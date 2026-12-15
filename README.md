@@ -294,6 +294,7 @@ notebooklm-toolkit/
 │   ├── discovery.py     # list_notebooks_from_web()
 │   ├── download.py      # download_all_media()
 │   ├── create.py        # create_notebook() (never touches existing notebooks)
+│   ├── delete.py        # delete_notebook(), guarded by id + exact title
 │   ├── sources.py       # add website sources / Discover / Gemini-suggested URLs
 │   ├── generation.py    # trigger + wait for Audio/Video Overviews
 │   ├── metadata.py      # YouTube title/description/tags from notebook sources
@@ -306,6 +307,7 @@ notebooklm-toolkit/
 │   ├── add.py           # add notebook to local library
 │   ├── download.py      # download Audio/Video Overviews headlessly
 │   ├── create.py        # create a new notebook
+│   ├── delete.py        # delete a notebook (--notebook id/URL and exact --title must match)
 │   ├── pipeline.py      # existing notebook → video + metadata bundle in uploads/
 │   └── upload.py        # upload a bundle to YouTube (--auth-only to sign in)
 ├── scripts/
