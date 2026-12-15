@@ -1,6 +1,6 @@
 # notebooklm-toolkit
 
-A Python toolkit for automating [Google NotebookLM](https://notebooklm.google.com) via browser automation ([patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)). Authenticate once, then list notebooks, query them with questions, and download Audio/Video Overviews — all headlessly.
+A Python toolkit for automating [Google NotebookLM](https://notebook.google.com) (now branded Gemini Notebook) via browser automation ([patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)). Authenticate once, then list notebooks, query them with questions, and download Audio/Video Overviews — all headlessly.
 
 ## Features
 
@@ -17,7 +17,7 @@ A Python toolkit for automating [Google NotebookLM](https://notebooklm.google.co
 
 - **Python 3.11+** (3.13 recommended — use conda or pyenv)
 - **Google Chrome** installed (patchright drives real Chrome for anti-detection)
-- **A Google account** with NotebookLM access ([notebooklm.google.com](https://notebooklm.google.com))
+- **A Google account** with NotebookLM access ([notebook.google.com](https://notebook.google.com); the old notebooklm.google.com redirects there)
 - **`gh` CLI** for GitHub operations (optional)
 
 ---
@@ -72,14 +72,30 @@ python cli/auth.py status
 # Verify the saved session actually works
 python cli/auth.py validate
 
-# Re-authenticate when session expires (~7 days)
+# Keep-alive: re-save cookies and refresh the YouTube token, never prompts
+python cli/auth.py refresh
+
+# Re-authenticate if Google ever drops the session
 python cli/auth.py reauth
 
 # Clear all auth data
 python cli/auth.py clear
 ```
 
-> **Why visible browser?** Google's login flow detects automation. Patchright patches many signals, but the initial login still needs to be completed by a human. After the first login, the persistent Chrome profile + injected cookies keep you authenticated for days.
+> **Why visible browser?** Google's login flow detects automation. Patchright patches many signals, but the initial login still needs to be completed by a human. After the first login, the persistent Chrome profile + injected cookies keep you authenticated.
+
+### Staying logged in (macOS)
+
+`scripts/keepalive.sh` runs `auth.py refresh` and shows a notification when a human has to sign in again. Install it as a daily launchd job (09:15 and at login):
+
+```bash
+cp scripts/tech.yashkhivasara.notebooklm-keepalive.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/tech.yashkhivasara.notebooklm-keepalive.plist
+```
+
+The plist holds this checkout's absolute path; edit it if you clone elsewhere. Output goes to `data/keepalive.log`.
+
+For the YouTube token to last, the Google Cloud OAuth app must be **In production**: apps left in *Testing* get refresh tokens that expire after 7 days.
 
 ---
 
@@ -143,7 +159,7 @@ Saves notebook metadata locally so you can reference it by ID instead of URL.
 
 ```bash
 python cli/add.py \
-  --url "https://notebooklm.google.com/notebook/your-id" \
+  --url "https://notebook.google.com/notebook/your-id" \
   --name "My Research Notebook" \
   --description "Papers on AI agents" \
   --topics "ai,agents,research" \
@@ -160,7 +176,7 @@ python cli/ask.py --question "What are the key findings about tool-use in LLMs?"
 
 # Target a specific notebook by URL
 python cli/ask.py \
-  --notebook-url "https://notebooklm.google.com/notebook/your-id" \
+  --notebook-url "https://notebook.google.com/notebook/your-id" \
   --question "Summarize the main papers"
 
 # Target by library ID
@@ -176,7 +192,7 @@ Downloads all generated Audio (.m4a) and Video (.mp4) Overviews headlessly.
 
 ```bash
 python cli/download.py \
-  --notebook-url "https://notebooklm.google.com/notebook/your-id" \
+  --notebook-url "https://notebook.google.com/notebook/your-id" \
   --output-dir "./downloads"
 
 # Debug with visible browser
@@ -199,7 +215,7 @@ A common use case: you maintain a NotebookLM notebook tracking weekly AI papers.
 
 ```bash
 python examples/weekly_workflow.py \
-  --notebook-url "https://notebooklm.google.com/notebook/your-id" \
+  --notebook-url "https://notebook.google.com/notebook/your-id" \
   --output-dir "./weekly_videos"
 ```
 
@@ -250,12 +266,13 @@ Set `DATA_DIR` in `.env` to store data elsewhere.
 
 | Problem | Solution |
 |---------|----------|
-| `Not authenticated` | Run `python cli/auth.py reauth` |
+| `Not authenticated` | Run `python cli/auth.py reauth` (logged-out visitors now land on `notebook.google.com/trynow`) |
 | No playable items found | Audio/Video Overview not generated yet — go to NotebookLM and wait for generation |
 | Download stuck | Add `--show-browser` to see what's happening |
 | Login loop after reauth | Delete `data/` entirely and run `python cli/auth.py setup` |
 | Rate limit / no answer | NotebookLM free tier: ~50 queries/day; wait and try again |
-| Session expired | Run `python cli/auth.py reauth` |
+| Session expired | Run `python cli/auth.py reauth`; check `data/keepalive.log` for when it last refreshed |
+| Gemini 503/429 errors | Free-tier models are often busy; calls already try a model chain. Set `GEMINI_MODEL` (comma list) in `.env` to change it |
 | `channel="chrome"` error | Google Chrome must be installed; patchright uses real Chrome, not Chromium |
 | Selector not found | NotebookLM UI may have changed; open an issue with `--show-browser` screenshot |
 
@@ -275,13 +292,25 @@ notebooklm-toolkit/
 │   ├── library.py       # NotebookLibrary — local CRUD
 │   ├── query.py         # ask_notebooklm()
 │   ├── discovery.py     # list_notebooks_from_web()
-│   └── download.py      # download_all_media()
+│   ├── download.py      # download_all_media()
+│   ├── create.py        # create_notebook() (never touches existing notebooks)
+│   ├── sources.py       # add website sources / Discover / Gemini-suggested URLs
+│   ├── generation.py    # trigger + wait for Audio/Video Overviews
+│   ├── metadata.py      # YouTube title/description/tags from notebook sources
+│   ├── gemini.py        # Gemini calls with a model fallback chain
+│   └── youtube.py       # OAuth + resumable YouTube upload
 ├── cli/                 # Thin CLI wrappers (always call via run.py)
-│   ├── auth.py          # setup | status | reauth | validate | clear
+│   ├── auth.py          # setup | status | reauth | validate | clear | refresh
 │   ├── ask.py           # --question --notebook-url/id --show-browser
 │   ├── list.py          # scrape NotebookLM homepage
 │   ├── add.py           # add notebook to local library
-│   └── download.py      # download Audio/Video Overviews headlessly
+│   ├── download.py      # download Audio/Video Overviews headlessly
+│   ├── create.py        # create a new notebook
+│   ├── pipeline.py      # existing notebook → video + metadata bundle in uploads/
+│   └── upload.py        # upload a bundle to YouTube (--auth-only to sign in)
+├── scripts/
+│   ├── keepalive.sh     # daily login keep-alive (launchd)
+│   └── tech.yashkhivasara.notebooklm-keepalive.plist
 ├── examples/
 │   └── weekly_workflow.py
 ├── requirements.txt
