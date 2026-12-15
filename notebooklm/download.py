@@ -7,6 +7,7 @@ from typing import List
 from patchright.sync_api import sync_playwright
 
 from notebooklm.browser import BrowserFactory
+from notebooklm.config import is_logged_out_url
 
 
 def close_overlays(page):
@@ -60,7 +61,12 @@ def get_play_items(page):
     """)
 
 
-def download_all_media(notebook_url: str, output_dir: str, headless: bool = True) -> List[str]:
+def download_all_media(
+    notebook_url: str,
+    output_dir: str,
+    headless: bool = True,
+    sections: tuple = ("Audio Overview", "Video Overview"),
+) -> List[str]:
     """
     Download all Audio and Video Overviews from a NotebookLM notebook.
 
@@ -96,12 +102,12 @@ def download_all_media(notebook_url: str, output_dir: str, headless: bool = True
             page.goto(notebook_url, wait_until="domcontentloaded", timeout=30000)
             time.sleep(5)
 
-            if "accounts.google.com" in page.url:
+            if is_logged_out_url(page.url):
                 print("Not authenticated.")
                 return []
 
-            print("  Expanding Studio sections...")
-            for aria_label in ["Audio Overview", "Video Overview"]:
+            print(f"  Expanding Studio sections: {', '.join(sections)}")
+            for aria_label in sections:
                 for btn in page.query_selector_all("button,[role='button']"):
                     if btn.get_attribute("aria-label") == aria_label and btn.is_visible():
                         btn.click()
@@ -150,6 +156,8 @@ def download_all_media(notebook_url: str, output_dir: str, headless: bool = True
                     print(f"     Could not find More button, skipping")
                     continue
 
+                before = {p.resolve() for p in output_path.iterdir() if p.is_file()}
+
                 try:
                     target_more.click(timeout=5000)
                 except Exception as e:
@@ -174,17 +182,24 @@ def download_all_media(notebook_url: str, output_dir: str, headless: bool = True
                     close_overlays(page)
                     continue
 
-                print(f"     Waiting for download (up to 30s)...")
-                deadline = time.time() + 30
+                print(f"     Waiting for download (up to 60s)...")
+                deadline = time.time() + 60
                 found_file = None
                 while time.time() < deadline:
                     time.sleep(1)
-                    candidates = sorted(output_path.iterdir(), key=lambda f: f.stat().st_mtime, reverse=True)
-                    complete = [f for f in candidates if not f.name.endswith(".crdownload") and f.is_file()]
-                    if complete and (time.time() - complete[0].stat().st_mtime) < 60:
-                        found_file = complete[0]
+                    new_files = [
+                        p for p in output_path.iterdir()
+                        if p.is_file()
+                        and p.resolve() not in before
+                        and not p.name.endswith(".crdownload")
+                    ]
+                    if new_files:
+                        candidate = max(new_files, key=lambda f: f.stat().st_mtime)
+                        size1 = candidate.stat().st_size
                         time.sleep(1.5)
-                        break
+                        if candidate.exists() and candidate.stat().st_size == size1 and size1 > 0:
+                            found_file = candidate
+                            break
 
                 if found_file:
                     safe_name = "".join(c if c.isalnum() or c in " _-." else "_" for c in name)
