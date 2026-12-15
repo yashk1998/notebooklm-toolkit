@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Auth management CLI: setup | status | reauth | clear | validate"""
+"""Auth management CLI: setup | status | reauth | clear | validate | refresh"""
 
 import argparse
 import sys
@@ -18,6 +18,10 @@ def main():
     sub.add_parser("status", help="Show auth status")
     sub.add_parser("validate", help="Verify auth works by loading NotebookLM")
     sub.add_parser("clear", help="Delete all auth data")
+    sub.add_parser(
+        "refresh",
+        help="Keep-alive for schedulers: re-save NotebookLM cookies and refresh the YouTube token (never prompts)",
+    )
 
     reauth_p = sub.add_parser("reauth", help="Clear and re-authenticate")
     reauth_p.add_argument("--timeout", type=float, default=10)
@@ -41,6 +45,8 @@ def main():
             print(f"  State age     : {info['state_age_hours']:.1f} hours")
         if info.get("authenticated_at_iso"):
             print(f"  Last auth     : {info['authenticated_at_iso']}")
+        if info.get("last_refreshed_iso"):
+            print(f"  Last refresh  : {info['last_refreshed_iso']}")
         print(f"  State file    : {info['state_file']}")
 
     elif args.command == "validate":
@@ -48,7 +54,16 @@ def main():
             print("Authentication is valid and working.")
         else:
             print("Authentication is invalid or expired.")
-            print("Run: python cli/auth.py reauth")
+            print("Run: python run.py cli/auth.py reauth")
+            sys.exit(1)
+
+    elif args.command == "refresh":
+        nb_ok = auth.refresh_session()
+        print(f"NotebookLM session : {'refreshed' if nb_ok else 'NEEDS LOGIN (run: python run.py cli/auth.py reauth)'}")
+        from notebooklm.youtube import refresh_token_noninteractive
+        yt_ok = refresh_token_noninteractive()
+        print(f"YouTube token      : {'refreshed' if yt_ok else 'NEEDS LOGIN (run: python run.py cli/upload.py --auth-only)'}")
+        if not (nb_ok and yt_ok):
             sys.exit(1)
 
     elif args.command == "clear":
