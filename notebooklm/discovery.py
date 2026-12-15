@@ -6,6 +6,7 @@ from typing import List, Dict
 from patchright.sync_api import sync_playwright
 
 from notebooklm.browser import BrowserFactory
+from notebooklm.config import NOTEBOOK_HOME, is_logged_out_url
 
 
 def list_notebooks_from_web(headless: bool = True) -> List[Dict]:
@@ -19,10 +20,10 @@ def list_notebooks_from_web(headless: bool = True) -> List[Dict]:
         page = context.new_page()
 
         try:
-            page.goto("https://notebooklm.google.com/", wait_until="domcontentloaded", timeout=30000)
+            page.goto(NOTEBOOK_HOME, wait_until="domcontentloaded", timeout=30000)
             time.sleep(3)
 
-            if "accounts.google.com" in page.url or "signin" in page.url.lower():
+            if is_logged_out_url(page.url):
                 print("Not authenticated. Run: python cli/auth.py reauth")
                 return []
 

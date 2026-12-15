@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 
 DATA_DIR = Path(os.getenv("DATA_DIR", Path(__file__).parent.parent / "data"))
@@ -33,3 +34,28 @@ USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
 LOGIN_TIMEOUT_MINUTES = 10
 QUERY_TIMEOUT_SECONDS = 120
 PAGE_LOAD_TIMEOUT = 30000
+
+# NotebookLM was rebranded "Gemini Notebook" and moved to notebook.google.com;
+# the old notebooklm.google.com host redirects there. Accept both.
+NOTEBOOK_HOME = "https://notebook.google.com/"
+NOTEBOOK_HOST_PATTERN = r"https://(?:notebook|notebooklm)\.google\.com"
+NOTEBOOK_URL_RE = re.compile(rf"^{NOTEBOOK_HOST_PATTERN}/")
+NOTEBOOK_PAGE_RE = re.compile(rf"^{NOTEBOOK_HOST_PATTERN}/notebook/([^/?#]+)", re.IGNORECASE)
+# Logged-out visitors land on the marketing page instead of accounts.google.com.
+_LOGGED_OUT_PATHS = ("/trynow",)
+
+
+def is_logged_in_url(url: str) -> bool:
+    """True when the browser sits on the app itself, not a login or landing page."""
+    if not NOTEBOOK_URL_RE.match(url or ""):
+        return False
+    path = re.sub(rf"^{NOTEBOOK_HOST_PATTERN}", "", url).split("?", 1)[0]
+    return not any(path.startswith(p) for p in _LOGGED_OUT_PATHS)
+
+
+def is_logged_out_url(url: str) -> bool:
+    url = url or ""
+    return "accounts.google.com" in url or "signin" in url.lower() or (
+        bool(NOTEBOOK_URL_RE.match(url)) and not is_logged_in_url(url)
+    )
+

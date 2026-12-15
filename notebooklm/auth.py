@@ -1,12 +1,18 @@
 import json
 import time
-import re
 import shutil
 from typing import Any, Dict
 
 from patchright.sync_api import sync_playwright, BrowserContext
 
-from notebooklm.config import BROWSER_STATE_DIR, STATE_FILE, AUTH_INFO_FILE, DATA_DIR
+from notebooklm.config import (
+    AUTH_INFO_FILE,
+    BROWSER_STATE_DIR,
+    DATA_DIR,
+    NOTEBOOK_HOME,
+    STATE_FILE,
+    is_logged_in_url,
+)
 from notebooklm.browser import BrowserFactory
 
 
@@ -57,28 +63,25 @@ class AuthManager:
             playwright = sync_playwright().start()
             context = BrowserFactory.launch_persistent_context(playwright, headless=headless)
             page = context.new_page()
-            page.goto("https://notebooklm.google.com", wait_until="domcontentloaded")
+            page.goto(NOTEBOOK_HOME, wait_until="domcontentloaded")
+            page.wait_for_timeout(3000)
 
-            if "notebooklm.google.com" in page.url and "accounts.google.com" not in page.url:
+            if is_logged_in_url(page.url):
                 print("Already authenticated!")
                 self._save_browser_state(context)
+                self._save_auth_info()
                 return True
 
             print(f"\nPlease log in to your Google account in the browser window...")
             print(f"Waiting up to {timeout_minutes} minutes for login...")
 
-            try:
-                page.wait_for_url(
-                    re.compile(r"^https://notebooklm\.google\.com/"),
-                    timeout=int(timeout_minutes * 60 * 1000),
-                )
+            if self._wait_for_login(context, timeout_minutes):
                 print("Login successful!")
                 self._save_browser_state(context)
                 self._save_auth_info()
                 return True
-            except Exception as e:
-                print(f"Authentication timeout: {e}")
-                return False
+            print(f"Authentication timeout: no signed-in NotebookLM page after {timeout_minutes} minutes.")
+            return False
         except Exception as e:
             print(f"Error: {e}")
             return False
@@ -93,6 +96,30 @@ class AuthManager:
                     playwright.stop()
                 except Exception:
                     pass
+
+    @staticmethod
+    def _has_google_session(context: BrowserContext) -> bool:
+        names = {c["name"] for c in context.cookies("https://notebook.google.com")}
+        return bool(names & {"SID", "__Secure-1PSID", "__Secure-3PSID"})
+
+    def _wait_for_login(self, context: BrowserContext, timeout_minutes: float) -> bool:
+        """Poll every tab until one is on the app with a Google session cookie.
+
+        Google's sign-in hops through several redirects, some of which abort or
+        detach frames; waiting on a single navigation dies on the first one.
+        Polling URLs and cookies survives that, and covers sign-in in a new tab.
+        """
+        deadline = time.time() + timeout_minutes * 60
+        while time.time() < deadline:
+            try:
+                urls = [pg.url for pg in context.pages]
+                if any(is_logged_in_url(u) for u in urls) and self._has_google_session(context):
+                    time.sleep(3)  # let the app finish setting its cookies
+                    return True
+            except Exception:
+                pass  # mid-navigation; try again next tick
+            time.sleep(1)
+        return False
 
     def _save_browser_state(self, context: BrowserContext):
         try:
@@ -145,9 +172,13 @@ class AuthManager:
             playwright = sync_playwright().start()
             context = BrowserFactory.launch_persistent_context(playwright, headless=True)
             page = context.new_page()
-            page.goto("https://notebooklm.google.com", wait_until="domcontentloaded", timeout=30000)
-            if "notebooklm.google.com" in page.url and "accounts.google.com" not in page.url:
+            page.goto(NOTEBOOK_HOME, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(3000)
+            if is_logged_in_url(page.url):
                 print("Authentication is valid")
+                # Google rotates session cookies; persist the fresh ones so the
+                # next launch does not inject stale cookies over them.
+                self._save_browser_state(context)
                 return True
             else:
                 print("Authentication is invalid (redirected to login)")
@@ -166,3 +197,28 @@ class AuthManager:
                     playwright.stop()
                 except Exception:
                     pass
+
+    def refresh_session(self) -> bool:
+        """Keep-alive: load NotebookLM headlessly and re-save rotated cookies.
+
+        Run this on a schedule (daily) so the Google session never goes stale.
+        Never opens a login window; returns False if a human must sign in again.
+        """
+        if not self.state_file.exists():
+            print("No saved session; run: python run.py cli/auth.py setup")
+            return False
+        ok = self.validate_auth()
+        if ok:
+            self._record_refresh()
+        return ok
+
+    def _record_refresh(self):
+        info = {}
+        if self.auth_info_file.exists():
+            try:
+                info = json.loads(self.auth_info_file.read_text())
+            except Exception:
+                info = {}
+        info["last_refreshed_iso"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.auth_info_file.write_text(json.dumps(info, indent=2))
+

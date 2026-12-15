@@ -6,7 +6,12 @@ from patchright.sync_api import sync_playwright
 
 from notebooklm.auth import AuthManager
 from notebooklm.browser import BrowserFactory, StealthUtils
-from notebooklm.config import QUERY_INPUT_SELECTORS, RESPONSE_SELECTORS
+from notebooklm.config import (
+    NOTEBOOK_URL_RE,
+    QUERY_INPUT_SELECTORS,
+    RESPONSE_SELECTORS,
+    is_logged_out_url,
+)
 
 # Appended to answers so Claude knows it can ask follow-up questions
 # (each call opens a fresh browser session, so context is not preserved)
@@ -47,7 +52,10 @@ def ask_notebooklm(question: str, notebook_url: str, headless: bool = True) -> O
         page = context.new_page()
         print("  Opening notebook...")
         page.goto(notebook_url, wait_until="domcontentloaded")
-        page.wait_for_url(re.compile(r"^https://notebooklm\.google\.com/"), timeout=10000)
+        page.wait_for_url(NOTEBOOK_URL_RE, timeout=10000)
+        if is_logged_out_url(page.url):
+            print("Not authenticated. Run: python run.py cli/auth.py reauth")
+            return None
 
         print("  Waiting for query input...")
         query_element = None
