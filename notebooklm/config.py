@@ -59,3 +59,16 @@ def is_logged_out_url(url: str) -> bool:
         bool(NOTEBOOK_URL_RE.match(url)) and not is_logged_in_url(url)
     )
 
+
+# Gemini models tried in order; the first that answers wins. Override with a
+# comma-separated GEMINI_MODEL in .env. Models get overloaded (503), hit
+# free-tier quota (429) or are retired (404), so never rely on a single one.
+GEMINI_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "GEMINI_MODEL",
+        "gemini-3.8-flash,gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,"
+        "gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+    ).split(",")
+    if m.strip()
+]

@@ -11,6 +11,7 @@ from notebooklm.library import NotebookLibrary
 from notebooklm.query import ask_notebooklm
 from notebooklm.download import download_all_media
 from notebooklm.discovery import list_notebooks_from_web
+from notebooklm.metadata import generate_youtube_metadata
 from notebooklm.youtube import get_youtube_service, upload_video
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     "ask_notebooklm",
     "download_all_media",
     "list_notebooks_from_web",
+    "generate_youtube_metadata",
     "get_youtube_service",
     "upload_video",
 ]
