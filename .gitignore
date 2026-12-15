@@ -12,3 +12,5 @@ build/
 *.egg-info/
 .DS_Store
 /tmp/notebooklm_debug.png
+uploads
+tmp/
