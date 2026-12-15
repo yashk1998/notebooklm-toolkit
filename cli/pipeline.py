@@ -11,9 +11,6 @@ The bundle is consumed by cli/upload.py (Phase 2) and cli/publish_blog.py (Phase
 """
 
 import argparse
-import json
-import re
-import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -21,63 +18,7 @@ from pathlib import Path
 from notebooklm.download import download_all_media
 from notebooklm.generation import wait_for_video_overview
 from notebooklm.metadata import generate_youtube_metadata
-
-
-VIDEO_EXTS = {".mp4", ".webm", ".mov"}
-AUDIO_EXTS = {".m4a", ".mp3", ".wav"}
-
-
-def _slugify(text: str, max_len: int = 60) -> str:
-    text = text.lower().strip()
-    text = re.sub(r"[^a-z0-9\s-]+", "", text)
-    text = re.sub(r"[\s_-]+", "-", text).strip("-")
-    return text[:max_len] or "untitled"
-
-
-def _write_bundle(bundle_dir: Path, metadata: dict, video: Path | None, audio: Path | None, topic: str, notebook_url: str) -> None:
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-
-    if video and video.exists():
-        dest = bundle_dir / "video.mp4"
-        if video.resolve() != dest.resolve():
-            shutil.move(str(video), str(dest))
-    if audio and audio.exists():
-        dest = bundle_dir / "audio.m4a"
-        if audio.resolve() != dest.resolve():
-            shutil.move(str(audio), str(dest))
-
-    if "_raw" in metadata:
-        (bundle_dir / "metadata_raw.txt").write_text(metadata["_raw"])
-        print(f"  Wrote raw metadata fallback to {bundle_dir / 'metadata_raw.txt'}")
-    else:
-        (bundle_dir / "title.txt").write_text(metadata.get("title", "").strip() + "\n")
-        (bundle_dir / "description.md").write_text(metadata.get("description", "").strip() + "\n")
-        tags = metadata.get("tags") or []
-        (bundle_dir / "tags.txt").write_text(", ".join(tags) + "\n")
-        chapters = metadata.get("chapters") or []
-        chapter_lines = [f"{c.get('timestamp','00:00')} {c.get('title','')}" for c in chapters]
-        (bundle_dir / "chapters.txt").write_text("\n".join(chapter_lines) + "\n")
-        (bundle_dir / "thumbnail_prompt.txt").write_text(metadata.get("thumbnail_prompt", "").strip() + "\n")
-
-        blog_summary = metadata.get("blog_summary", "").strip()
-        blog_md = (
-            f"# {metadata.get('title', topic).strip()}\n\n"
-            f"{blog_summary}\n\n"
-            f"{{{{YOUTUBE_EMBED}}}}\n\n"
-            f"---\n*This post accompanies a video summary generated from primary sources via "
-            f"NotebookLM. Subscribe / book a call at the links in the video description.*\n"
-        )
-        (bundle_dir / "blog_draft.md").write_text(blog_md)
-
-    record = {
-        "topic": topic,
-        "notebook_url": notebook_url,
-        "generated_at": datetime.now().isoformat(),
-        "video": "video.mp4" if (bundle_dir / "video.mp4").exists() else None,
-        "audio": "audio.m4a" if (bundle_dir / "audio.m4a").exists() else None,
-        "metadata": metadata,
-    }
-    (bundle_dir / "metadata.json").write_text(json.dumps(record, indent=2))
+from notebooklm.bundle import AUDIO_EXTS, VIDEO_EXTS, slugify as _slugify, write_bundle as _write_bundle
 
 
 def main() -> int:
