@@ -33,7 +33,15 @@ def get_play_items(page):
                 if (!btns[i].offsetParent) continue;
 
                 let name = '';
-                let el = btns[i].parentElement;
+                // Current UI: <artifact-library-item> rows read
+                // "videocam | Unread | <title> | 9:59 · Explainer · 1 source | ...".
+                const row = btns[i].closest('artifact-library-item');
+                if (row) {
+                    const lines = (row.innerText || '').split('\\n').map(t => t.trim()).filter(Boolean);
+                    const title = lines.find(t => !/^[a-z_]+$/.test(t) && t !== 'Unread' && !t.includes('·'));
+                    if (title) name = title.slice(0, 60);
+                }
+                let el = name ? null : btns[i].parentElement;
                 for (let depth = 0; depth < 8 && el; depth++) {
                     const title = el.querySelector('[class*="title"],[class*="name"],h1,h2,h3,h4');
                     if (title) { name = title.textContent.trim().slice(0, 60); break; }
@@ -106,15 +114,27 @@ def download_all_media(
                 print("Not authenticated.")
                 return []
 
-            print(f"  Expanding Studio sections: {', '.join(sections)}")
+            # Legacy UI only: sections were accordions (aria-expanded="false").
+            # In the current UI these buttons open the Generate dialog instead,
+            # and finished items are already listed, so leave them alone.
             for aria_label in sections:
                 for btn in page.query_selector_all("button,[role='button']"):
-                    if btn.get_attribute("aria-label") == aria_label and btn.is_visible():
+                    if (
+                        btn.get_attribute("aria-label") == aria_label
+                        and btn.is_visible()
+                        and btn.get_attribute("aria-expanded") == "false"
+                    ):
+                        print(f"  Expanding legacy Studio section: {aria_label}")
                         btn.click()
                         time.sleep(2)
                         break
 
-            time.sleep(2)
+            try:
+                page.get_by_role("button", name="Play").first.wait_for(
+                    state="visible", timeout=30000
+                )
+            except Exception:
+                pass
             items = get_play_items(page)
             print(f"  Found {len(items)} playable item(s)\n")
 
