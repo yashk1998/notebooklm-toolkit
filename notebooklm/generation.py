@@ -16,7 +16,10 @@ def _expand_studio_sections(page) -> None:
         for btn in page.query_selector_all("button,[role='button']"):
             if btn.get_attribute("aria-label") == aria_label and btn.is_visible():
                 try:
-                    if btn.get_attribute("aria-expanded") != "true":
+                    # Only legacy accordions carry aria-expanded. In the current UI
+                    # the same aria-label is the tile that opens the Generate dialog,
+                    # so clicking it on every poll would start new generations.
+                    if btn.get_attribute("aria-expanded") == "false":
                         btn.click()
                         time.sleep(1)
                 except Exception:
@@ -26,51 +29,68 @@ def _expand_studio_sections(page) -> None:
 
 def overview_status(page) -> dict:
     """Return playable, generating, and failure state for each Studio section."""
-    return page.evaluate("""
-        () => {
-            const visible = el => !!(el && el.offsetParent);
-            const sectionFor = el => {
-                let node = el;
-                for (let depth = 0; depth < 10 && node; depth++, node = node.parentElement) {
-                    const text = (node.innerText || '').toLowerCase();
-                    const hasVideo = text.includes('video overview');
-                    const hasAudio = text.includes('audio overview');
-                    if (hasVideo && !hasAudio) return 'video';
-                    if (hasAudio && !hasVideo) return 'audio';
-                }
-                return null;
-            };
-            const result = {
-                video: {playable: 0, failed: false, generating: false},
-                audio: {playable: 0, failed: false, generating: false},
-            };
-            const buttons = Array.from(document.querySelectorAll('button,[role="button"]'));
-            for (const button of buttons) {
-                if (!visible(button)) continue;
-                const label = (button.getAttribute('aria-label') || '').trim().toLowerCase();
-                if (label !== 'play') continue;
-                const section = sectionFor(button);
-                if (section) result[section].playable += 1;
-            }
-            const stateNodes = Array.from(document.querySelectorAll(
-                '[role="alert"], [class*="status"], [class*="error"], '
-                + '[class*="progress"], mat-spinner'
-            )).filter(visible);
-            for (const node of stateNodes) {
-                const section = sectionFor(node);
-                if (!section) continue;
-                const text = (node.innerText || node.getAttribute('aria-label') || '').toLowerCase();
-                if (/failed|try again|could not generate|couldn't generate/.test(text)) {
-                    result[section].failed = true;
-                }
-                if (/generating|creating|in progress|preparing/.test(text) ||
-                    node.matches('mat-spinner,[role="progressbar"]')) {
-                    result[section].generating = true;
-                }
-            }
-            return result;
-        }
-    """)
+    return page.evaluate(OVERVIEW_STATUS_JS)
+
+
+# Studio lists finished items as <artifact-library-item> rows such as
+# "videocam | Engine of AI | 9:59 · Explainer · 1 source"; the icon ligature and
+# the format word say whether a row is a video or an audio overview.
+OVERVIEW_STATUS_JS = """
+() => {
+    const visible = el => !!(el && el.offsetParent);
+    const kindOf = raw => {
+        const text = (raw || '').toLowerCase();
+        if (/videocam|video overview|\\b(explainer|cinematic|short)\\b/.test(text)) return 'video';
+        if (/audio_spark|graphic_eq|headphones|audio overview|deep dive|\\bbrief\\b|immersive|critique|debate/.test(text)) return 'audio';
+        return null;
+    };
+    const rowFor = el => {
+        const row = el.closest('artifact-library-item');
+        if (row) return row;
+        let node = el;
+        for (let depth = 0; depth < 6 && node.parentElement; depth++) node = node.parentElement;
+        return node;
+    };
+    const result = {
+        video: {playable: 0, failed: false, generating: false},
+        audio: {playable: 0, failed: false, generating: false},
+    };
+    for (const button of document.querySelectorAll('button,[role="button"]')) {
+        if (!visible(button)) continue;
+        if ((button.getAttribute('aria-label') || '').trim().toLowerCase() !== 'play') continue;
+        const kind = kindOf(rowFor(button).innerText);
+        if (kind) result[kind].playable += 1;
+    }
+    const lines = (document.body.innerText || '').split('\\n');
+    for (const line of lines) {
+        const lower = line.toLowerCase();
+        const kind = /video overview/.test(lower) ? 'video' : /audio overview/.test(lower) ? 'audio' : null;
+        if (!kind) continue;
+        if (/^\\s*generating\\b/.test(lower)) result[kind].generating = true;
+        if (/failed|could not generate|couldn't generate/.test(lower)) result[kind].failed = true;
+    }
+    for (const row of document.querySelectorAll('artifact-library-item')) {
+        const text = (row.innerText || '').toLowerCase();
+        const kind = kindOf(text);
+        if (kind && /failed|try again|could not generate|couldn't generate/.test(text)) result[kind].failed = true;
+    }
+    return result;
+}
+"""
+
+
+def _wait_for_studio(page, timeout_seconds: float = 30) -> None:
+    """Studio items render several seconds after the page loads."""
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        try:
+            if page.locator("artifact-library-item").count() or page.get_by_text(
+                re.compile(r"^\s*Generating", re.I)
+            ).count():
+                return
+        except Exception:
+            pass
+        time.sleep(1)
 
 
 def _save_failure_screenshot(page, screenshot_dir, section: str) -> None:
@@ -148,17 +168,99 @@ def _section_generate_button(page, section: str):
     return None
 
 
+def _open_customize_dialog(page, section: str):
+    """Current UI: the Studio tile itself opens "Customize <section>"."""
+    tile = _first_visible(page.get_by_role("button", name=section, exact=True))
+    if tile is None:
+        return None
+    tile.click(timeout=5000)
+    time.sleep(2)
+    dialog = _first_visible(page.locator("[role='dialog'], mat-dialog-container"))
+    if dialog is None or "customize" not in (dialog.inner_text() or "").lower():
+        return None
+    print(f"  {section} customize dialog opened via Studio tile.")
+    return dialog
+
+
+def _choose_format(dialog, section: str, overview_format: Optional[str]) -> None:
+    if not overview_format:
+        return
+    options = dialog.locator("mat-radio-button, [role='radio']").filter(
+        has_text=re.compile(rf"^\s*{re.escape(overview_format)}\b", re.I)
+    )
+    option = _first_visible(options)
+    if option is None:
+        raise RuntimeError(f"{section} format {overview_format!r} not offered in the dialog.")
+    option.click(timeout=5000)
+    time.sleep(0.5)
+    print(f"  {section} format: {overview_format}.")
+
+
+def _confirm_dialog(dialog, section: str, focus_prompt: Optional[str]) -> None:
+    if focus_prompt:
+        fields = dialog.locator(
+            "textarea, input[type='text'], [contenteditable='true']"
+        )
+        focus = None
+        for index in range(fields.count()):
+            field = fields.nth(index)
+            label = " ".join(
+                filter(
+                    None,
+                    [
+                        field.get_attribute("aria-label"),
+                        field.get_attribute("placeholder"),
+                    ],
+                )
+            )
+            if field.is_visible() and re.search(
+                r"focus|what.*ai|describe", label, re.I
+            ):
+                focus = field
+                break
+        if focus is None:
+            raise RuntimeError(
+                f"A focus prompt was supplied, but the {section} focus field was not found."
+            )
+        focus.click(timeout=5000)
+        try:
+            focus.type(focus_prompt, delay=45)
+        except Exception:
+            focus.fill(focus_prompt)
+        print(f"  Added focus prompt for {section}.")
+
+    confirm = _first_visible(
+        dialog.get_by_role(
+            "button",
+            name=re.compile(r"^(generate( now)?|create|start)( overview)?$", re.I),
+        )
+    )
+    if confirm is None:
+        confirm = _first_visible(dialog.locator("button[type='submit']"))
+    if confirm is None:
+        raise RuntimeError(f"Could not confirm {section} generation dialog.")
+    confirm.click(timeout=5000)
+    print(f"  Triggered {section} generation.")
+
+
 def _trigger_overview(
     page,
     section: str,
     focus_prompt: Optional[str],
     screenshot_dir: Optional[Path],
+    overview_format: Optional[str] = None,
 ) -> None:
     try:
-        _expand_studio_sections(page)
+        _wait_for_studio(page, timeout_seconds=15)
         status = overview_status(page).get(section.split()[0].lower(), {})
         if status.get("playable") or status.get("generating"):
             print(f"  {section} already exists or is generating; skipping trigger.")
+            return
+
+        dialog = _open_customize_dialog(page, section)
+        if dialog is not None:
+            _choose_format(dialog, section, overview_format)
+            _confirm_dialog(dialog, section, focus_prompt)
             return
 
         generate = _section_generate_button(page, section)
@@ -173,50 +275,7 @@ def _trigger_overview(
             print(f"  Triggered {section} generation.")
             return
 
-        if focus_prompt:
-            fields = dialog.locator(
-                "textarea, input[type='text'], [contenteditable='true']"
-            )
-            focus = None
-            for index in range(fields.count()):
-                field = fields.nth(index)
-                label = " ".join(
-                    filter(
-                        None,
-                        [
-                            field.get_attribute("aria-label"),
-                            field.get_attribute("placeholder"),
-                        ],
-                    )
-                )
-                if field.is_visible() and re.search(
-                    r"focus|what.*ai|describe", label, re.I
-                ):
-                    focus = field
-                    break
-            if focus is None:
-                raise RuntimeError(
-                    f"A focus prompt was supplied, but the {section} focus field was not found."
-                )
-            focus.click(timeout=5000)
-            try:
-                focus.type(focus_prompt, delay=45)
-            except Exception:
-                focus.fill(focus_prompt)
-            print(f"  Added focus prompt for {section}.")
-
-        confirm = _first_visible(
-            dialog.get_by_role(
-                "button",
-                name=re.compile(r"^(generate|create|start)( overview)?$", re.I),
-            )
-        )
-        if confirm is None:
-            confirm = _first_visible(dialog.locator("button[type='submit']"))
-        if confirm is None:
-            raise RuntimeError(f"Could not confirm {section} generation dialog.")
-        confirm.click(timeout=5000)
-        print(f"  Triggered {section} generation.")
+        _confirm_dialog(dialog, section, focus_prompt)
     except Exception:
         _save_failure_screenshot(page, screenshot_dir, section)
         raise
@@ -226,9 +285,15 @@ def trigger_video_overview(
     page,
     focus_prompt: Optional[str] = None,
     screenshot_dir: Optional[Path] = None,
+    video_format: Optional[str] = "Explainer",
 ) -> None:
-    """Trigger Video Overview generation in an open notebook page."""
-    _trigger_overview(page, "Video Overview", focus_prompt, screenshot_dir)
+    """Trigger Video Overview generation in an open notebook page.
+
+    ``video_format`` is one of the dialog's formats: Explainer (structured,
+    16:9), Cinematic (richer, 16:9) or Short (vertical 9:16). None keeps
+    NotebookLM's default.
+    """
+    _trigger_overview(page, "Video Overview", focus_prompt, screenshot_dir, video_format)
 
 
 def trigger_audio_overview(
@@ -236,7 +301,10 @@ def trigger_audio_overview(
     focus_prompt: Optional[str] = None,
     screenshot_dir: Optional[Path] = None,
 ) -> None:
-    """Trigger Audio Overview generation in an open notebook page."""
+    """Trigger Audio Overview generation in an open notebook page.
+
+    The dialog offers Deep Dive, Brief and Immersive; NotebookLM's default is kept.
+    """
     _trigger_overview(page, "Audio Overview", focus_prompt, screenshot_dir)
 
 
@@ -266,6 +334,7 @@ def wait_for_overviews(
             if is_logged_out_url(page.url):
                 print("  Not authenticated.")
                 return False
+            _wait_for_studio(page)
 
             while True:
                 _expand_studio_sections(page)
@@ -305,7 +374,7 @@ def wait_for_overviews(
                 time.sleep(poll_seconds)
                 try:
                     page.reload(wait_until="domcontentloaded", timeout=30000)
-                    time.sleep(3)
+                    _wait_for_studio(page)
                 except Exception as reload_error:
                     print(f"  Reload failed; next poll will retry: {reload_error}")
         finally:

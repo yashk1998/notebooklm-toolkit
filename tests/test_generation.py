@@ -38,7 +38,7 @@ class GenerationTests(unittest.TestCase):
     def test_trigger_video_overview_targets_video_section(self, trigger):
         trigger_video_overview("page", focus_prompt="Focus on benchmarks")
         trigger.assert_called_once_with(
-            "page", "Video Overview", "Focus on benchmarks", None
+            "page", "Video Overview", "Focus on benchmarks", None, "Explainer"
         )
 
     @patch("notebooklm.generation._trigger_overview")
