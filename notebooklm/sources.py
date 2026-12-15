@@ -237,16 +237,74 @@ def add_source_urls(
     return len(unique_urls)
 
 
+def _discover_via_research_box(page, topic: str, timeout_seconds: float) -> Optional[int]:
+    """Current UI: a "Search the web for new sources" box in the Sources panel.
+
+    Submitting runs Fast Research, which lists ~10 web sources ("3 shown, N more")
+    with Delete / Import buttons. Returns how many were offered, or None when the
+    box is absent (legacy UI) so the caller can fall back.
+    """
+    boxes = page.get_by_role(
+        "textbox", name=re.compile(r"discover sources based on", re.I)
+    )
+    box = _first_visible(boxes)
+    if box is None:
+        return None
+    pending = _first_visible(
+        page.get_by_role("button", name=re.compile(r"^\s*import\s*$", re.I))
+    )
+    if not box.is_enabled() and pending is not None:
+        # A finished research run (e.g. from an interrupted earlier attempt) is
+        # waiting; the box stays disabled until it is imported or dismissed.
+        print("  Discovery: importing research results left by an earlier run.")
+    else:
+        box.click(timeout=5000)
+        box.type(topic, delay=30)
+        submit = _first_visible(page.get_by_role("button", name="Submit", exact=True))
+        if submit is None:
+            box.press("Enter")
+        else:
+            submit.click(timeout=5000)
+        print("  Discovery: Fast Research started via the Sources search box.")
+
+    deadline = time.time() + timeout_seconds
+    import_button = None
+    while time.time() < deadline:
+        time.sleep(5)
+        body = page.inner_text("body")
+        if re.search(r"research (failed|couldn.t)|no sources found", body, re.I):
+            raise RuntimeError("NotebookLM Fast Research found no usable sources.")
+        if re.search(r"research completed", body, re.I):
+            import_button = _first_visible(
+                page.get_by_role("button", name=re.compile(r"^\s*import\s*$", re.I))
+            )
+            if import_button is not None:
+                break
+    if import_button is None:
+        raise RuntimeError("Fast Research did not finish with an Import button in time.")
+
+    body = page.inner_text("body")
+    more = re.search(r"(\d+) more sources?", body)
+    offered = (int(more.group(1)) if more else 0) + 3
+    import_button.click(timeout=5000)
+    print(f"  Discovery: imported ~{offered} researched source(s).")
+    return offered
+
+
 def discover_sources(
     page,
     topic: str,
     screenshot_dir: Optional[Path] = None,
+    timeout_seconds: float = 180,
 ) -> int:
-    """Use NotebookLM's Discover sources flow and import all suggestions."""
+    """Find web sources for a topic with NotebookLM and import them all."""
     topic = topic.strip()
     if not topic:
         raise ValueError("Discovery topic must not be empty.")
     try:
+        imported = _discover_via_research_box(page, topic, timeout_seconds)
+        if imported is not None:
+            return imported
         _click_strategies(
             page,
             "Discover sources",
