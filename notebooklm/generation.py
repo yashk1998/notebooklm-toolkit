@@ -186,9 +186,12 @@ def _choose_format(dialog, section: str, overview_format: Optional[str]) -> None
     if not overview_format:
         return
     options = dialog.locator("mat-radio-button, [role='radio']").filter(
-        has_text=re.compile(rf"^\s*{re.escape(overview_format)}\b", re.I)
+        has_text=re.compile(rf"\b{re.escape(overview_format)}\b", re.I)
     )
     option = _first_visible(options)
+    if option is None:
+        # The radio element can be zero-sized behind its card; click the label.
+        option = _first_visible(dialog.get_by_text(overview_format, exact=True))
     if option is None:
         raise RuntimeError(f"{section} format {overview_format!r} not offered in the dialog.")
     option.click(timeout=5000)
