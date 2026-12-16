@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -796,3 +797,18 @@ class RestageTests(ApprovalBase):
         for slug in ("../x", "2026-12-22-nope"):
             with self.subTest(slug=slug):
                 self.assertTrue(approval.restage(slug, BEFORE).startswith(approval.REFUSED))
+
+
+class ApprovedAtTests(ApprovalBase):
+    def test_approve_records_when_it_was_approved(self):
+        self.save()
+        approval.approve(CODE, None, AFTER)
+        self.assertEqual(load_episode("2026-12-22-some-paper").approved_at, AFTER.isoformat())
+
+    def test_old_state_files_without_approved_at_still_load(self):
+        self.save()
+        path = state.PAPERS_DIR / "episodes" / "2026-12-22-some-paper.json"
+        data = json.loads(path.read_text())
+        data.pop("approved_at", None)
+        path.write_text(json.dumps(data))
+        self.assertIsNone(load_episode("2026-12-22-some-paper").approved_at)

@@ -280,6 +280,18 @@ class BuildFeedTests(FeedTestCase):
             ),
         )
 
+    def test_late_approval_dates_the_item_at_the_approval_not_the_slot(self):
+        late = make_ep(approved_at="2026-12-23T15:30:00+05:30")  # approved a day after the slot
+        on_time = make_ep(slug="2026-12-25-other", slot="2026-12-25T10:00:00+05:30",
+                          approved_at="2026-12-21T09:00:00+05:30")
+        now = datetime(2026, 12, 26, tzinfo=timezone.utc)
+        found = items(feed.build_feed([late, on_time], now))
+        dates = {i.findtext("guid"): parsedate_to_datetime(i.findtext("pubDate")) for i in found}
+        ist = timezone(timedelta(hours=5, minutes=30))
+        self.assertEqual(dates[late.slug], datetime(2026, 12, 23, 15, 30, tzinfo=ist))
+        self.assertEqual(dates[on_time.slug], datetime(2026, 12, 25, 10, 0, tzinfo=ist))
+        self.assertEqual([i.findtext("guid") for i in found], [on_time.slug, late.slug])  # newest first
+
     def test_item_description_links_disclosure_and_text(self):
         ep = make_ep(
             brief_path=self.brief_path(),

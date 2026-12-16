@@ -118,6 +118,20 @@ def _slot(ep: EpisodeState) -> datetime:
     return slot if slot.tzinfo else slot.replace(tzinfo=IST)
 
 
+def _pub_date(ep: EpisodeState) -> datetime:
+    """The item's date: the slot, or the approval time when the approval came after the slot."""
+    slot = _slot(ep)
+    if not ep.approved_at:
+        return slot
+    try:
+        approved = datetime.fromisoformat(ep.approved_at)
+    except ValueError:
+        return slot
+    if approved.tzinfo is None:
+        approved = approved.replace(tzinfo=IST)
+    return max(slot, approved)
+
+
 def _load_brief(ep: EpisodeState) -> Brief | None:
     if not ep.brief_path:
         return None
@@ -189,7 +203,7 @@ def _add_item(channel: ET.Element, ep: EpisodeState) -> None:
     _sub(
         item,
         "pubDate",
-        format_datetime(_slot(ep).astimezone(timezone.utc), usegmt=True),
+        format_datetime(_pub_date(ep).astimezone(timezone.utc), usegmt=True),
     )
     _sub(
         item,
@@ -215,7 +229,7 @@ def build_feed(episodes: list[EpisodeState], now: datetime) -> str:
         raise ValueError("now must be timezone-aware")
     live = sorted(
         (
-            (_slot(ep), ep)
+            (_pub_date(ep), ep)
             for ep in episodes
             if ep.status in PUBLIC_STATUSES and _slot(ep) <= now
         ),

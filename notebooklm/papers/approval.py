@@ -364,6 +364,7 @@ def _apply(ep, take, now, slot, names, description, current_description, ghost_c
             ghost_error = _one_line(exc)
 
     ep.status = "approved"
+    ep.approved_at = now.isoformat()
     state.save_episode(ep)
     return publish_now, scheduled, ghost_filled, ghost_error
 

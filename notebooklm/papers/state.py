@@ -48,6 +48,7 @@ class EpisodeState:
     mp3_bytes: int | None = None
     duration_s: float | None = None
     failures: dict[str, int] = field(default_factory=dict)
+    approved_at: str | None = None  # ISO time of the approval; a late one dates the feed item
 
 
 @dataclass
