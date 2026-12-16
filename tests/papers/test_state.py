@@ -54,6 +54,7 @@ class EpisodeStateTests(TempDataDirCase):
             status="staged",
             notebook_url="https://notebooklm.google.com/notebook/abc",
             video_id="vid1",
+            blog_url="https://blog.example.com/p/some-paper/",
             staged_blobs={"mp3": "podcast-staging/x.mp3"},
             approval_code="1234",
             mp3_bytes=1000,
@@ -68,6 +69,7 @@ class EpisodeStateTests(TempDataDirCase):
     def test_defaults(self):
         ep = make_episode()
         self.assertIsNone(ep.notebook_url)
+        self.assertIsNone(ep.blog_url)
         self.assertEqual(ep.staged_blobs, {})
         self.assertEqual(ep.public_blobs, {})
         self.assertEqual(ep.failures, {})

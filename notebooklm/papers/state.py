@@ -32,6 +32,7 @@ class EpisodeState:
     notebook_title: str | None = None
     brief_path: str | None = None
     video_id: str | None = None
+    blog_url: str | None = None
     playlist_item_id: str | None = None
     ghost_post_id: str | None = None
     ghost_updated_at: str | None = None
