@@ -1,0 +1,929 @@
+"""The weekly "Paper to Practice" pipeline: dair-ai week in, two staged episodes out.
+
+``run_week`` reads the newest dair-ai week, has Claude pick two papers, plans their
+Tuesday/Friday slots and then takes each episode through these steps, in order::
+
+    notebook -> sources -> brief -> generate -> wait -> download -> assemble -> stage -> request
+
+Every step is checkpointed in the episode's state file (``state.save_episode``) and
+every external creation records its id the moment it exists (notebook URL, each
+source URL, each generation trigger, each staged blob, the video id, the playlist
+item, the Ghost image and draft), so a crash followed by a re-run creates each of
+them exactly once. The browser steps run inside one ``BrowserLock`` so the login
+keep-alive never shares the Chrome profile with a run.
+
+Nothing here makes anything public: the video is private, the files go to the
+private staging container and the blog post is a draft. Only ``approval`` publishes,
+and ``publish_due`` adds approved episodes to the feed once their slot has come.
+``link_blogs`` is the one post-publication edit: it adds the published blog's URL to
+the YouTube description and the feed item, reading Ghost without writing to it.
+"""
+
+import html
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import requests
+from googleapiclient.errors import HttpError
+
+from notebooklm import create, download, generation, sources
+from notebooklm.browser import BrowserFactory
+from notebooklm.bundle import AUDIO_EXTS, VIDEO_EXTS, slugify
+from notebooklm.papers import (
+    approval, art, brief, dair, feed, ghost, media, schedule, select, state, storage, yt,
+)
+from notebooklm.papers.brief import CREDIT_LINE, DISCLOSURE, Brief
+from notebooklm.papers.schedule import IST
+from notebooklm.papers.select import Chosen, Selection
+from notebooklm.papers.state import EpisodeState, WeekState
+
+REPO_DIR = Path(__file__).resolve().parents[2]
+# Local working folders: uploads/<slug>/ per episode, uploads/weeks/<week>/ per week.
+UPLOADS_DIR = Path(os.getenv("PAPERS_UPLOADS_DIR") or REPO_DIR / "uploads")
+
+STEPS = ("notebook", "sources", "brief", "generate", "wait", "download", "assemble", "stage", "request")
+BROWSER_STEPS = STEPS[:6]
+KINDS = ("video", "audio", "infographic")
+# Fixed per-episode blob names (staging: podcast-staging/<slug>/<name>), with content types.
+BLOB_TYPES = {
+    "audio.mp3": "audio/mpeg",
+    "episode-art.jpg": "image/jpeg",
+    "infographic.png": "image/png",
+    "blog-header.jpg": "image/jpeg",
+}
+PAPER_SLUG_CHARS = 40
+NOTEBOOK_TITLE_CHARS = 100
+SETTLE_SECONDS = 8  # let a freshly opened notebook render before using it
+SOURCES_READY_TIMEOUT_SECONDS = 900
+WAIT_TIMEOUT_SECONDS = 3600  # video ~16 min, audio longer; both papers generate in parallel
+WAIT_POLL_SECONDS = 60
+URL_CHECK_TIMEOUT_SECONDS = 10
+URL_CHECK_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; PaperToPractice/1.0)"}
+EXCERPT_MAX_CHARS = 300  # Ghost rejects longer custom excerpts
+CLEANUP_AFTER = timedelta(days=30)
+SERIES_TAG = "Paper to Practice"
+TAG_PREFIX = "paper-to-practice-"
+DAIR_REPO_URL = "https://github.com/dair-ai/AI-Papers-of-the-Week"
+SPOTIFY_PREFIX = "Listen to the podcast: "
+PLAYLIST_PREFIX = "Watch the whole series: "
+BLOG_PREFIX = "Read the blog: "
+# ``ep.completed`` markers besides STEPS. Approval owns the ``approve:*`` names.
+MARK_THUMBNAIL = "stage:thumbnail"
+LINK_DESCRIPTION = "link:description"
+LINK_FEED = "link:feed"
+
+
+class PipelineError(RuntimeError):
+    """One or more episodes stopped; the message says which and why."""
+
+
+def _now() -> datetime:
+    return datetime.now(IST)
+
+
+def _aware(value: datetime, name: str) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
+    return value
+
+
+def _slot(ep: EpisodeState) -> datetime:
+    slot = datetime.fromisoformat(ep.slot_iso)
+    return slot if slot.tzinfo else slot.replace(tzinfo=IST)
+
+
+def _norm(title: str) -> str:
+    return re.sub(r"\s+", " ", title or "").strip().casefold()
+
+
+def _ep_dir(slug: str) -> Path:
+    return UPLOADS_DIR / slug
+
+
+def _week_dir(week_id: str) -> Path:
+    return UPLOADS_DIR / "weeks" / week_id
+
+
+def _done(ep: EpisodeState, step: str) -> bool:
+    return step in ep.completed
+
+
+def _mark(ep: EpisodeState, step: str) -> None:
+    if step not in ep.completed:
+        ep.completed.append(step)
+    state.save_episode(ep)
+    print(f"  [{ep.slug}] done: {step}")
+
+
+def _write_text(path: Path, text: str) -> None:
+    """Write ``text`` atomically (temp file in the same folder, then rename)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def paper_slug(title: str) -> str:
+    return slugify(title, PAPER_SLUG_CHARS).strip("-") or "paper"
+
+
+def playlist_url(playlist_id: str) -> str:
+    return f"https://www.youtube.com/playlist?list={playlist_id}"
+
+
+# ---------------------------------------------------------------------------
+# Collaborators the tests replace
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _browser_page(headless: bool = True):
+    """One Chrome session on the shared profile, closed on exit."""
+    from patchright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        context = BrowserFactory.launch_persistent_context(playwright, headless=headless)
+        try:
+            page = context.new_page()
+            page.set_viewport_size({"width": 1400, "height": 900})
+            yield page
+        finally:
+            context.close()
+
+
+def _ghost_client() -> ghost.GhostClient:
+    url, key = os.getenv("GHOST_URL"), os.getenv("GHOST_ADMIN_API_KEY")
+    for name, value in (("GHOST_URL", url), ("GHOST_ADMIN_API_KEY", key)):
+        if not value:
+            raise RuntimeError(f"{name} is not set; add it to .env")
+    return ghost.GhostClient(url, key)
+
+
+def url_resolves(url: str) -> bool:
+    """True when ``url`` answers 2xx or 3xx (HEAD, or GET for servers that refuse HEAD)."""
+    if not re.match(r"https?://\S+$", (url or "").strip()):
+        return False
+    try:
+        resp = requests.head(url, allow_redirects=False, timeout=URL_CHECK_TIMEOUT_SECONDS,
+                             headers=URL_CHECK_HEADERS)
+        code = resp.status_code
+        resp.close()
+        if code >= 400 and code not in (404, 410):
+            resp = requests.get(url, allow_redirects=False, timeout=URL_CHECK_TIMEOUT_SECONDS,
+                                headers=URL_CHECK_HEADERS, stream=True)
+            code = resp.status_code
+            resp.close()
+    except requests.RequestException:
+        return False
+    return 200 <= code < 400
+
+
+# ---------------------------------------------------------------------------
+# Week planning
+# ---------------------------------------------------------------------------
+
+
+def _week_planned(week_id: str) -> bool:
+    try:
+        return "planned" in state.load_week(week_id).completed
+    except FileNotFoundError:
+        return False
+
+
+def unfinished_episodes() -> list[EpisodeState]:
+    """Episodes a run still has work for: planned, or staged without a sent request."""
+    return [
+        ep for ep in state.all_episodes()
+        if ep.status == "planned" or (ep.status == "staged" and not _done(ep, "request"))
+    ]
+
+
+def _selection(week: dair.Week) -> Selection:
+    """Claude's pick for ``week``, asked once and saved (a re-run never asks again)."""
+    path = _week_dir(week.id) / "selection.json"
+    if path.is_file():
+        return Selection.model_validate_json(path.read_text(encoding="utf-8"))
+    selection = select.select_papers(week, state.covered_titles())
+    _write_text(path, selection.model_dump_json(indent=2))
+    return selection
+
+
+def _fallback_urls(entry, chosen_url: str) -> list[str]:
+    """Other paper URLs from the dair-ai entry, tried when the chosen one does not resolve."""
+    if entry is None:
+        return []
+    candidates = [dair.paper_url(entry), entry.links.get("paper")]
+    out: list[str] = []
+    for url in candidates:
+        url = (url or "").strip()
+        if url and url != chosen_url.strip() and url not in out:
+            out.append(url)
+    return out
+
+
+def _why_picked(reason: str, angle: str) -> str | None:
+    parts = [reason.strip()]
+    if angle.strip():
+        parts.append(f"Episode angle: {angle.strip()}")
+    return " ".join(p for p in parts if p) or None
+
+
+def _plan_week(week: dair.Week, now: datetime, save: bool = True) -> list[EpisodeState]:
+    """Create the week's two planned episodes (slots and slugs fixed now, before any upload)."""
+    selection = _selection(week)
+    everything = state.all_episodes()
+    existing = {_norm(ep.paper_title): ep for ep in everything if ep.week_id == week.id}
+    taken = {_slot(ep) for ep in everything}
+    pending = [c for c in selection.chosen if _norm(c.title) not in existing]
+    slots = iter(schedule.plan_week_slots(now, taken) if pending else [])
+    reasons = {_norm(r.title): r.reason for r in selection.rankings}
+    entries = {_norm(p.title): p for p in week.papers}
+
+    episodes = []
+    for chosen in selection.chosen:
+        key = _norm(chosen.title)
+        if key in existing:
+            episodes.append(existing[key])
+            continue
+        slot = next(slots)
+        ep = EpisodeState(
+            slug=f"{slot.date().isoformat()}-{paper_slug(chosen.title)}",
+            week_id=week.id,
+            paper_title=chosen.title,
+            paper_url=chosen.paper_url.strip(),
+            slot_iso=slot.isoformat(),
+            status="planned",
+            why_picked=_why_picked(reasons.get(key, ""), chosen.angle),
+        )
+        if save:
+            _save_chosen(ep, chosen, _fallback_urls(entries.get(key), chosen.paper_url))
+            state.save_episode(ep)
+        episodes.append(ep)
+    if save:
+        state.save_week(WeekState(
+            week_id=week.id,
+            selected_slugs=[ep.slug for ep in episodes],
+            covered_titles=[ep.paper_title for ep in episodes],
+            completed=["planned"],
+        ))
+    return episodes
+
+
+def _save_chosen(ep: EpisodeState, chosen: Chosen, fallbacks: list[str]) -> None:
+    _write_text(_ep_dir(ep.slug) / "chosen.json", json.dumps(
+        {"chosen": chosen.model_dump(), "fallback_urls": fallbacks}, indent=2, ensure_ascii=False))
+
+
+def _load_chosen(ep: EpisodeState) -> tuple[Chosen, list[str]]:
+    data = json.loads((_ep_dir(ep.slug) / "chosen.json").read_text(encoding="utf-8"))
+    return Chosen.model_validate(data["chosen"]), list(data.get("fallback_urls") or [])
+
+
+# ---------------------------------------------------------------------------
+# Browser steps: notebook, sources, brief, generate, wait, download
+# ---------------------------------------------------------------------------
+
+
+def notebook_title(ep: EpisodeState) -> str:
+    return " ".join(f"Paper to Practice: {ep.paper_title}".split())[:NOTEBOOK_TITLE_CHARS]
+
+
+def _open(page, url: str) -> None:
+    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    if SETTLE_SECONDS:
+        time.sleep(SETTLE_SECONDS)
+
+
+def _source_urls(ep: EpisodeState) -> list[str]:
+    """Paper and code URLs that resolve; a dead paper URL falls back to the dair-ai link."""
+    chosen, fallbacks = _load_chosen(ep)
+    urls: list[str] = []
+    paper = chosen.paper_url.strip()
+    if url_resolves(paper):
+        urls.append(paper)
+    else:
+        alt = next((u for u in fallbacks if url_resolves(u)), None)
+        if alt:
+            print(f"  [{ep.slug}] paper URL {paper} does not resolve; using {alt}")
+            chosen = chosen.model_copy(update={"paper_url": alt})
+            _save_chosen(ep, chosen, [u for u in fallbacks if u != alt])
+            ep.paper_url = alt
+            state.save_episode(ep)
+            urls.append(alt)
+        else:
+            print(f"  [{ep.slug}] paper URL {paper} does not resolve and there is no working "
+                  "fallback; skipping it as a source (web research still runs)")
+    for url in chosen.code_urls:
+        url = url.strip()
+        if url in urls:
+            continue
+        if url_resolves(url):
+            urls.append(url)
+        else:
+            print(f"  [{ep.slug}] code URL {url} does not resolve; skipping it")
+    return urls
+
+
+def _add_sources(page, ep: EpisodeState, d: Path) -> None:
+    if not _done(ep, "sources:urls"):
+        # One marker per URL, so a crash part-way never adds a source twice.
+        for url in _source_urls(ep):
+            marker = f"sources:url:{url}"
+            if not _done(ep, marker):
+                sources.add_source_urls(page, [url], screenshot_dir=d)
+                _mark(ep, marker)
+        _mark(ep, "sources:urls")
+    if not _done(ep, "sources:research"):
+        sources.discover_sources(
+            page,
+            ep.paper_title,
+            screenshot_dir=d,
+            timeout_seconds=sources.PAPER_RESEARCH_TIMEOUT_SECONDS,
+            research_mode=sources.PAPER_RESEARCH_MODE,
+        )
+        _mark(ep, "sources:research")
+    if not sources.wait_for_sources_ready(page, min_count=1, timeout_seconds=SOURCES_READY_TIMEOUT_SECONDS):
+        raise RuntimeError("sources did not finish processing in time; re-run to continue")
+    _mark(ep, "sources")
+
+
+def _recent_formats(ep: EpisodeState, limit: int = 4) -> list[str]:
+    formats = []
+    for other in state.all_episodes():
+        if other.slug == ep.slug or not other.brief_path:
+            continue
+        try:
+            formats.append(_load_brief(other).video_format)
+        except (OSError, ValueError):
+            continue
+    return formats[-limit:]
+
+
+def _save_brief(ep: EpisodeState, b: Brief) -> None:
+    path = _ep_dir(ep.slug) / "brief.json"
+    _write_text(path, b.model_dump_json(indent=2))
+    ep.brief_path = str(path)
+
+
+def _load_brief(ep: EpisodeState) -> Brief:
+    return Brief.model_validate_json(Path(ep.brief_path).read_text(encoding="utf-8"))
+
+
+def _brief_step(ep: EpisodeState, d: Path, headless: bool) -> None:
+    chosen, _ = _load_chosen(ep)
+    material_path = d / "material.txt"
+    if material_path.is_file():
+        material = material_path.read_text(encoding="utf-8")
+    else:
+        material = brief.extract_material(ep.notebook_url, headless=headless)
+        _write_text(material_path, material)
+    b = brief.write_brief(chosen, material, _recent_formats(ep))
+    _save_brief(ep, b)
+    _mark(ep, "brief")
+
+
+def _trigger(kind: str, page, b: Brief, d: Path) -> None:
+    if kind == "video":
+        generation.trigger_video_overview(
+            page, focus_prompt=b.video_focus, screenshot_dir=d, video_format=b.video_format)
+    elif kind == "audio":
+        length = generation.AUDIO_LENGTH_LONGEST if b.audio_format == "Deep Dive" else None
+        generation.trigger_audio_overview(
+            page, focus_prompt=b.audio_focus, screenshot_dir=d,
+            audio_format=b.audio_format, audio_length=length)
+    else:
+        generation.trigger_infographic(page, prompt=b.infographic_prompt, screenshot_dir=d)
+
+
+def _prepare(ep: EpisodeState, headless: bool) -> None:
+    """notebook, sources, brief, generate."""
+    d = _ep_dir(ep.slug)
+    d.mkdir(parents=True, exist_ok=True)
+    if not (_done(ep, "notebook") and _done(ep, "sources")):
+        with _browser_page(headless) as page:
+            if not _done(ep, "notebook"):
+                ep.notebook_title = notebook_title(ep)
+                ep.notebook_url = create.create_notebook(ep.notebook_title, page=page, screenshot_dir=d)
+                _mark(ep, "notebook")
+            else:
+                _open(page, ep.notebook_url)
+            if not _done(ep, "sources"):
+                _add_sources(page, ep, d)
+    if not _done(ep, "brief"):
+        _brief_step(ep, d, headless)
+    if not _done(ep, "generate"):
+        b = _load_brief(ep)
+        with _browser_page(headless) as page:
+            _open(page, ep.notebook_url)
+            for kind in KINDS:
+                marker = f"generate:{kind}"
+                if not _done(ep, marker):
+                    _trigger(kind, page, b, d)
+                    _mark(ep, marker)
+        _mark(ep, "generate")
+
+
+def _wait(ep: EpisodeState, headless: bool) -> bool:
+    return generation.wait_for_overviews(
+        ep.notebook_url,
+        min_video=1,
+        min_audio=1,
+        min_infographic=1,
+        timeout_seconds=WAIT_TIMEOUT_SECONDS,
+        poll_seconds=WAIT_POLL_SECONDS,
+        headless=headless,
+    )
+
+
+def _failed_kinds(ep: EpisodeState, headless: bool) -> list[str]:
+    """Generations NotebookLM itself reports as failed."""
+    with _browser_page(headless) as page:
+        _open(page, ep.notebook_url)
+        status = generation.overview_status(page) or {}
+    return [k for k in KINDS if (status.get(k) or {}).get("failed")]
+
+
+def _stop(ep: EpisodeState, kinds: list[str]) -> None:
+    ep.status = "failed"
+    state.save_episode(ep)
+    raise PipelineError(
+        f"NotebookLM reports the {', '.join(kinds)} generation failed again after one retry, so "
+        f"this episode is stopped and no further generations will be made. Check the notebook "
+        f"({ep.notebook_url}); to resume once it is sorted out, set status back to \"planned\" "
+        "in the episode state file."
+    )
+
+
+def _retry(ep: EpisodeState, kinds: list[str], headless: bool) -> None:
+    """Re-trigger each failed generation once; a second failure stops the episode."""
+    retried = [k for k in kinds if _done(ep, f"retry:{k}")]
+    if retried:
+        _stop(ep, retried)
+    for kind in kinds:
+        ep.failures[kind] = max(ep.failures.get(kind, 0), 1)
+    state.save_episode(ep)
+    b = _load_brief(ep)
+    d = _ep_dir(ep.slug)
+    with _browser_page(headless) as page:
+        _open(page, ep.notebook_url)
+        for kind in kinds:
+            print(f"  [{ep.slug}] NotebookLM reports the {kind} generation failed; retrying it once")
+            _trigger(kind, page, b, d)
+            _mark(ep, f"retry:{kind}")
+
+
+def _wait_step(ep: EpisodeState, headless: bool) -> None:
+    if not _wait(ep, headless):
+        failed = _failed_kinds(ep, headless)
+        if not failed:
+            raise RuntimeError(
+                f"generations not ready within {WAIT_TIMEOUT_SECONDS}s and none reported failed; "
+                "nothing was re-triggered. Re-run to keep waiting."
+            )
+        _retry(ep, failed, headless)
+        if not _wait(ep, headless):
+            failed = _failed_kinds(ep, headless)
+            if failed:
+                _stop(ep, failed)
+            raise RuntimeError("generations not ready after the retry; re-run to keep waiting")
+    _mark(ep, "wait")
+
+
+def _audio_source(d: Path) -> Path | None:
+    return next(iter(sorted(d.glob("audio-source.*"))), None)
+
+
+def _newest(paths: list[Path]) -> Path:
+    return max(paths, key=lambda p: p.stat().st_mtime)
+
+
+def _download_step(ep: EpisodeState, headless: bool) -> None:
+    d = _ep_dir(ep.slug)
+    downloads = d / "_downloads"
+    video, infographic = d / "video.mp4", d / "infographic.png"
+    if not video.is_file() or _audio_source(d) is None:
+        files = [Path(f) for f in download.download_all_media(
+            ep.notebook_url, str(downloads), headless=headless,
+            sections=("Video Overview", "Audio Overview"))]
+        videos = [f for f in files if f.is_file() and f.suffix.lower() in VIDEO_EXTS]
+        audios = [f for f in files if f.is_file() and f.suffix.lower() in AUDIO_EXTS]
+        if not videos or not audios:
+            raise RuntimeError(
+                f"download incomplete ({len(videos)} video, {len(audios)} audio); re-run to retry")
+        if not video.is_file():
+            _newest(videos).replace(video)
+        if _audio_source(d) is None:
+            audio = _newest(audios)
+            audio.replace(d / f"audio-source{audio.suffix.lower()}")
+    if not infographic.is_file():
+        found = download.download_infographic(ep.notebook_url, str(downloads), headless=headless)
+        if found is None or not Path(found).is_file():
+            raise RuntimeError("the infographic did not download; re-run to retry")
+        Path(found).replace(infographic)
+    shutil.rmtree(downloads, ignore_errors=True)
+    _mark(ep, "download")
+
+
+def _collect(ep: EpisodeState, headless: bool) -> None:
+    """wait, download."""
+    if not _done(ep, "wait"):
+        _wait_step(ep, headless)
+    if not _done(ep, "download"):
+        _download_step(ep, headless)
+
+
+# ---------------------------------------------------------------------------
+# Offline and API steps: assemble, stage, request
+# ---------------------------------------------------------------------------
+
+
+def _assemble(ep: EpisodeState) -> None:
+    d = _ep_dir(ep.slug)
+    b = _load_brief(ep)
+    infographic = d / "infographic.png"
+    art.render_thumbnail(b.thumb_hook, b.thumb_subhead, b.accent, d / "thumbnail.jpg")
+    art.render_episode_art(infographic, b.thumb_hook, b.accent, d / "episode-art.jpg")
+    art.render_blog_header(infographic, b.thumb_hook, b.accent, d / "blog-header.jpg")
+    source = _audio_source(d)
+    if source is None:
+        raise RuntimeError("no downloaded audio to convert")
+    size, duration = media.to_podcast_mp3(source, d / "audio.mp3", b.yt_title, d / "episode-art.jpg")
+    ep.mp3_bytes, ep.duration_s = int(size), float(duration)
+    _mark(ep, "assemble")
+
+
+def _insert_before_credit(description: str, line: str) -> str:
+    """Put ``line`` just above the credit line (or at the end when there is none)."""
+    marker = "\n\n" + CREDIT_LINE
+    at = description.rfind(marker)
+    if at < 0:
+        return f"{description.rstrip()}\n\n{line}"
+    return f"{description[:at]}\n\n{line}{description[at:]}"
+
+
+def with_series_link(description: str, playlist_id: str) -> str:
+    """The description with one podcast link: Spotify when ``SPOTIFY_SHOW_URL`` is set, else the playlist."""
+    spotify = os.getenv("SPOTIFY_SHOW_URL", "").strip()
+    if spotify.startswith("https://"):
+        line = SPOTIFY_PREFIX + spotify
+    else:
+        line = PLAYLIST_PREFIX + playlist_url(playlist_id)
+    kept = "\n".join(
+        ln for ln in description.splitlines() if not ln.startswith((SPOTIFY_PREFIX, PLAYLIST_PREFIX)))
+    kept = re.sub(r"\n{3,}", "\n\n", kept).strip()
+    return _insert_before_credit(kept, line)
+
+
+def excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
+    """One line of at most ``limit`` characters, cut on a word boundary with an ellipsis."""
+    flat = " ".join((text or "").split())
+    if len(flat) <= limit:
+        return flat
+    cut = flat[: limit - 1]
+    if flat[len(cut)] != " " and " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:.-") + "…"
+
+
+def blog_body(ep: EpisodeState, b: Brief) -> str:
+    """Draft HTML: take placeholder, video, audio player, the brief's blog, disclosure and credit.
+
+    The audio player points at the final public URL, which only resolves after approval;
+    the private video likewise shows only once it is public.
+    """
+    audio = storage.public_url(f"{storage.EPISODES_PREFIX}/{ep.slug}/audio.mp3")
+    video = html.escape(f"https://www.youtube.com/embed/{ep.video_id}", quote=True)
+    parts = [
+        ghost.TAKE_PLACEHOLDER,
+        '<figure class="kg-card kg-embed-card"><iframe width="560" height="315" '
+        f'src="{video}" title="{html.escape(b.yt_title, quote=True)}" frameborder="0" '
+        'allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; '
+        'picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" '
+        "allowfullscreen></iframe></figure>",
+        f'<p><audio controls preload="none" src="{html.escape(audio, quote=True)}"></audio></p>',
+        b.blog_html,
+    ]
+    if DISCLOSURE not in b.blog_html:
+        parts.append(f"<p><em>{html.escape(DISCLOSURE, quote=False)}</em></p>")
+    if CREDIT_LINE not in b.blog_html:
+        parts.append(f'<p><a href="{DAIR_REPO_URL}">{html.escape(CREDIT_LINE, quote=False)}</a></p>')
+    return "\n".join(parts)
+
+
+def _feature_image(client, d: Path) -> str:
+    """Upload blog-header.jpg to Ghost once; the URL is kept next to the episode files."""
+    record = d / "ghost-feature-image.txt"
+    if record.is_file() and record.read_text(encoding="utf-8").strip():
+        return record.read_text(encoding="utf-8").strip()
+    url = client.upload_image(d / "blog-header.jpg")
+    _write_text(record, url)
+    return url
+
+
+def _move_slot_if_passed(ep: EpisodeState) -> None:
+    """A slot that passed before staging finished moves to the next free one; the slug stays."""
+    current = _now()
+    if _slot(ep) > current:
+        return
+    taken = {_slot(other) for other in state.all_episodes() if other.slug != ep.slug}
+    new = schedule.next_free_slot(current, taken)
+    print(f"  [{ep.slug}] slot {ep.slot_iso} passed before staging finished; moved to {new.isoformat()}")
+    ep.slot_iso = new.isoformat()
+
+
+def _stage(ep: EpisodeState) -> None:
+    d = _ep_dir(ep.slug)
+    for name, content_type in BLOB_TYPES.items():
+        if name in ep.staged_blobs:
+            continue
+        path = d / name
+        if not path.is_file():
+            if name in approval.REQUIRED_FILES:
+                raise RuntimeError(f"{path} is missing; re-run assemble")
+            continue
+        blob = f"{ep.slug}/{name}"
+        storage.upload(storage.STAGING, blob, path, content_type)
+        ep.staged_blobs[name] = blob
+        state.save_episode(ep)
+
+    playlist_id = yt.ensure_playlist()
+    b = _load_brief(ep)
+    description = with_series_link(b.yt_description, playlist_id)
+    if description != b.yt_description:
+        # The feed item reads its description from the brief, so both carry the same text.
+        b = b.model_copy(update={"yt_description": description})
+        _save_brief(ep, b)
+        state.save_episode(ep)
+
+    if not ep.video_id:
+        ep.video_id = yt.upload_private(d / "video.mp4", b.yt_title, description, b.tags)
+        state.save_episode(ep)
+    if not _done(ep, MARK_THUMBNAIL) and "thumbnail" not in ep.failures:
+        try:
+            yt.set_thumbnail(ep.video_id, d / "thumbnail.jpg")
+            _mark(ep, MARK_THUMBNAIL)
+        except HttpError as exc:
+            ep.failures["thumbnail"] = ep.failures.get("thumbnail", 0) + 1
+            state.save_episode(ep)
+            print(f"  [{ep.slug}] YouTube refused the custom thumbnail (not fatal): {exc}")
+    if not ep.playlist_item_id:
+        ep.playlist_item_id = yt.add_to_playlist(playlist_id, ep.video_id)
+        state.save_episode(ep)
+
+    if not ep.ghost_post_id:
+        client = _ghost_client()
+        feature = _feature_image(client, d)
+        summary = b.yt_description.split("\n\n", 1)[0]
+        ep.ghost_post_id, ep.ghost_updated_at = client.create_draft(
+            b.blog_title,
+            blog_body(ep, b),
+            feature,
+            [SERIES_TAG, f"{TAG_PREFIX}{ep.slug}"],
+            excerpt(summary) or excerpt(ep.paper_title),
+        )
+        state.save_episode(ep)
+
+    _move_slot_if_passed(ep)
+    if not ep.approval_code:
+        ep.approval_code = approval.new_unique_code()
+    ep.status = "staged"
+    _mark(ep, "stage")
+
+
+def request_text(ep: EpisodeState) -> str:
+    """The approval request, plus a note when YouTube refused the custom thumbnail."""
+    text = approval.request_text(ep)
+    if "thumbnail" in ep.failures:
+        text += (
+            "\n\nNote: YouTube refused the custom thumbnail (custom thumbnails need the channel's "
+            "phone verification in YouTube Studio), so the video shows an automatic frame for now. "
+            f"The thumbnail is at {_ep_dir(ep.slug) / 'thumbnail.jpg'}."
+        )
+    return text
+
+
+def send_request(ep: EpisodeState) -> str:
+    """Build the request, save it to uploads/<slug>/approval-request.txt and return it."""
+    text = request_text(ep)
+    _write_text(_ep_dir(ep.slug) / "approval-request.txt", text)
+    return text
+
+
+def _finish(ep: EpisodeState, headless: bool) -> None:
+    """assemble, stage, request."""
+    if not _done(ep, "assemble"):
+        _assemble(ep)
+    if not _done(ep, "stage"):
+        _stage(ep)
+    if not _done(ep, "request"):
+        text = send_request(ep)
+        print(f"\n{text}\n")
+        _mark(ep, "request")
+
+
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
+
+
+def next_step(ep: EpisodeState) -> str:
+    if ep.status in ("planned", "staged"):
+        for step in STEPS:
+            if not _done(ep, step):
+                return step
+        return "awaiting approval"
+    return {"approved": "goes live at its slot", "published": "live",
+            "skipped": "skipped", "failed": "stopped (needs a human)"}.get(ep.status, ep.status)
+
+
+def run_week(now: datetime, headless: bool = True, dry_run: bool = False) -> list[EpisodeState]:
+    """Plan the newest dair-ai week if it is new, then take every unfinished episode to staged.
+
+    Returns the episodes worked on (``[]`` when there was nothing to do). With ``dry_run``
+    it only plans (saving Claude's selection so it is not asked twice) and prints the plan,
+    creating nothing. Raises ``PipelineError`` naming every episode that stopped; the others
+    still finish.
+    """
+    _aware(now, "now")
+    try:
+        week = dair.fetch_latest_week()
+    except Exception as exc:
+        if not unfinished_episodes():
+            raise
+        print(f"Could not read the newest dair-ai week ({exc}); continuing unfinished episodes.")
+        week = None
+
+    if week is not None and not _week_planned(week.id):
+        if dry_run:
+            planned = _plan_week(week, now, save=False)
+            for ep in planned:
+                print(f"Would stage {ep.slug} ({ep.paper_title}) for {approval._slot_text(_slot(ep))}")
+            return planned
+        print(f"Planning week {week.id}: {week.title}")
+        _plan_week(week, now)
+
+    episodes = unfinished_episodes()
+    if dry_run:
+        for ep in episodes:
+            print(f"Would continue {ep.slug} at step {next_step(ep)}")
+        return episodes
+    if not episodes:
+        print("Nothing to do: the newest week is already processed and no episode is unfinished.")
+        return []
+
+    errors: dict[str, str] = {}
+
+    def guarded(fn, ep):
+        if ep.slug in errors:
+            return
+        try:
+            fn(ep, headless)
+        except Exception as exc:  # one episode stopping must not stop the other
+            errors[ep.slug] = f"{type(exc).__name__}: {exc}"
+            print(f"  [{ep.slug}] stopped: {errors[ep.slug]}")
+
+    needs_browser = [ep for ep in episodes if not all(_done(ep, s) for s in BROWSER_STEPS)]
+    if needs_browser:
+        with state.BrowserLock(blocking=True):
+            for ep in needs_browser:  # both papers generate in parallel
+                guarded(_prepare, ep)
+            for ep in needs_browser:
+                guarded(_collect, ep)
+    for ep in episodes:
+        guarded(_finish, ep)
+
+    if errors:
+        raise PipelineError(
+            "episode(s) stopped; fix the cause and re-run to continue:\n"
+            + "\n".join(f"- {slug}: {why}" for slug, why in errors.items())
+        )
+    return episodes
+
+
+def has_work(now: datetime) -> bool:
+    """True when a run would do something: an unfinished episode, or a new dair-ai week."""
+    if unfinished_episodes():
+        return True
+    try:
+        week = dair.fetch_latest_week()
+    except Exception as exc:
+        print(f"precheck: could not read the newest dair-ai week ({exc})", file=sys.stderr)
+        return False
+    return not _week_planned(week.id)
+
+
+def publish_due(now: datetime) -> list[str]:
+    """Publish the feed with every approved episode whose slot has come; mark those published.
+
+    Does nothing when nothing new is due, so it is safe to run as often as wanted. The
+    statuses change only after the feed upload succeeded.
+    """
+    _aware(now, "now")
+    episodes = state.all_episodes()
+    due = [ep for ep in episodes if ep.status == "approved" and _slot(ep) <= now]
+    if not due:
+        return []
+    feed.publish_feed(episodes, now)
+    for ep in due:
+        ep.status = "published"
+        state.save_episode(ep)
+    return [ep.slug for ep in due]
+
+
+def _in_feed(ep: EpisodeState, now: datetime) -> bool:
+    return ep.status in feed.PUBLIC_STATUSES and _slot(ep) <= now
+
+
+def _blog_url(posts: list[dict]) -> str | None:
+    for post in posts:
+        url = (post.get("url") or "").strip()
+        if re.match(r"https://\S+$", url):
+            return url
+    return None
+
+
+def link_blogs(now: datetime | None = None) -> list[str]:
+    """Link each episode's blog once Yash has published it (read-only on Ghost).
+
+    For a published post tagged ``paper-to-practice-<slug>``: record ``ep.blog_url``, add a
+    "Read the blog" line to the YouTube description once, and republish the feed when the
+    episode is already in it. Returns the slugs changed by this run.
+    """
+    now = _aware(now or _now(), "now")
+    pending = [
+        ep for ep in state.all_episodes()
+        if ep.status in feed.PUBLIC_STATUSES and ep.video_id
+        and not (ep.blog_url and _done(ep, LINK_DESCRIPTION) and _done(ep, LINK_FEED))
+    ]
+    if not pending:
+        return []
+    client = None
+    changed: list[str] = []
+    feed_wanted: list[EpisodeState] = []
+    for ep in pending:
+        if not ep.blog_url:
+            client = client or _ghost_client()
+            url = _blog_url(client.published_posts_with_tag(f"{TAG_PREFIX}{ep.slug}"))
+            if not url:
+                continue
+            ep.blog_url = url
+            state.save_episode(ep)
+        changed.append(ep.slug)
+        if not _done(ep, LINK_DESCRIPTION):
+            line = BLOG_PREFIX + ep.blog_url
+            current = yt.get_description(ep.video_id)
+            if line not in current:
+                updated = _insert_before_credit(current, line)
+                if len(updated) > yt.MAX_DESCRIPTION:
+                    print(f"  [{ep.slug}] the blog link would push the YouTube description past "
+                          f"{yt.MAX_DESCRIPTION} characters; add it by hand: {ep.blog_url}")
+                else:
+                    yt.update_description(ep.video_id, updated)
+            _mark(ep, LINK_DESCRIPTION)
+        if not _done(ep, LINK_FEED):
+            if _in_feed(ep, now):
+                feed_wanted.append(ep)
+            else:
+                _mark(ep, LINK_FEED)  # publish_due will list it with the link
+    if feed_wanted:
+        feed.publish_feed(state.all_episodes(), now)
+        for ep in feed_wanted:
+            _mark(ep, LINK_FEED)
+    return changed
+
+
+def cleanup_local(now: datetime) -> list[Path]:
+    """Delete local video, audio and downloads 30 days after a published episode's slot.
+
+    State, brief, art and the approval request stay; YouTube and Azure keep the masters.
+    """
+    _aware(now, "now")
+    removed: list[Path] = []
+    for ep in state.all_episodes():
+        if ep.status != "published" or _slot(ep) + CLEANUP_AFTER > now:
+            continue
+        d = _ep_dir(ep.slug)
+        if not d.is_dir():
+            continue
+        targets = [d / "video.mp4", *sorted(d.glob("audio*")), d / "_downloads"]
+        for path in targets:
+            if path.is_dir():
+                shutil.rmtree(path)
+                removed.append(path)
+            elif path.is_file():
+                path.unlink()
+                removed.append(path)
+    return removed

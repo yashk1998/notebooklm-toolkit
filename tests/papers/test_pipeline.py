@@ -1,0 +1,673 @@
+"""Weekly pipeline orchestration, with every browser and network collaborator faked.
+
+The fakes count calls, so the crash-injection tests can prove that a crash at any
+step followed by a re-run creates each external thing (notebook, source, generation,
+blob, video, playlist item, Ghost image and draft) exactly once.
+"""
+
+import contextlib
+import io
+import os
+import tempfile
+import unittest
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+from googleapiclient.errors import HttpError
+
+from notebooklm.papers import approval, ghost, pipeline, state
+from notebooklm.papers.brief import CREDIT_LINE, DISCLOSURE, Brief, Source
+from notebooklm.papers.dair import PaperEntry, Week
+from notebooklm.papers.schedule import IST
+from notebooklm.papers.select import Chosen, Ranked, Selection
+from notebooklm.papers.state import EpisodeState, load_episode, save_episode
+
+NOW = datetime(2026, 12, 14, 7, 30, tzinfo=IST)  # a Monday morning
+STAGED_AT = NOW + timedelta(hours=6)
+SLUG1 = "2026-12-15-synthetic-alpha-routing"
+SLUG2 = "2026-12-18-synthetic-beta-memory"
+ALPHA_URL = "https://arxiv.org/abs/2612.00001"
+BETA_URL = "https://arxiv.org/abs/2612.00002"
+CODE_URL = "https://github.com/example/alpha-routing"
+
+# Synthetic week (never dair-ai text).
+WEEK = Week(
+    id="2026-12-07",
+    title="Top AI Papers of the Week (December 7 - December 13) 2026",
+    papers=[
+        PaperEntry(1, "Synthetic Alpha Routing", "Made-up summary one.", {"paper": ALPHA_URL}),
+        PaperEntry(2, "Synthetic Beta Memory", "Made-up summary two.",
+                   {"paper": "https://example.org/beta.pdf", "arxiv": BETA_URL}),
+        PaperEntry(3, "Synthetic Gamma Thing", "Made-up summary three.", {"paper": "https://example.org/g"}),
+    ],
+)
+SELECTION = Selection(
+    rankings=[
+        Ranked(rank=1, title="Synthetic Alpha Routing", reason="Clear method, many builders.", chosen=True),
+        Ranked(rank=2, title="Synthetic Beta Memory", reason="Useful memory idea.", chosen=True),
+        Ranked(rank=3, title="Synthetic Gamma Thing", reason="Too thin.", chosen=False),
+    ],
+    chosen=[
+        Chosen(title="Synthetic Alpha Routing", paper_url=ALPHA_URL, code_urls=[CODE_URL],
+               angle="How routing cuts agent cost."),
+        Chosen(title="Synthetic Beta Memory", paper_url=BETA_URL, code_urls=[],
+               angle="Why memory beats context length."),
+    ],
+)
+BLOG_HTML = "<h2>How it works</h2><p>The body of the blog.</p>"
+DESCRIPTION = (
+    "A synthetic summary of the paper.\n\nWhat you'll learn\n- one thing\n\nSources\n- "
+    + ALPHA_URL + f"\n\n{CREDIT_LINE}\n\n{DISCLOSURE}"
+)
+
+
+def make_brief(title="Synthetic Alpha Routing") -> Brief:
+    return Brief(
+        video_format="Explainer",
+        video_focus="how it works use cases already used analogy misconceptions limitations",
+        audio_format="Deep Dive",
+        audio_focus="argue through the misconceptions",
+        infographic_prompt="one clear infographic",
+        yt_title=f"{title}, explained",
+        yt_description=DESCRIPTION,
+        tags=["ai", "paper"],
+        thumb_hook="Route Smarter Now",
+        thumb_subhead="A synthetic subhead",
+        accent="teal",
+        blog_title=f"{title}: the blog",
+        blog_html=BLOG_HTML,
+        sources=[Source(title=title, url=ALPHA_URL)],
+    )
+
+
+# Collaborators that drive the shared Chrome profile: all must run under the browser lock.
+BROWSER_CALLS = {"browser_page", "extract_material", "wait_for_overviews", "download_all_media",
+                 "download_infographic"}
+
+
+class Crash(Exception):
+    """Injected failure."""
+
+
+class FakePage:
+    def __init__(self, harness):
+        self.harness = harness
+        self.url = None
+
+    def goto(self, url, **kwargs):
+        self.harness.calls["goto"] += 1
+        self.url = url
+
+
+class FakeGhost:
+    def __init__(self, harness):
+        self.h = harness
+
+    def upload_image(self, path, ref=None):
+        return self.h.call("upload_image", lambda: "https://blog.example.com/content/images/header.jpg",
+                           path=path)
+
+    def create_draft(self, title, html, feature_image, tags, excerpt):
+        n = self.h.calls["create_draft"] + 1
+        return self.h.call("create_draft", lambda: (f"post{n}", "2026-12-14T08:00:00.000Z"),
+                           title=title, html=html, feature_image=feature_image, tags=tags, excerpt=excerpt)
+
+    def published_posts_with_tag(self, tag):
+        return self.h.call("published_posts_with_tag", lambda: self.h.blog_posts.get(tag, []), tag=tag)
+
+
+class Harness:
+    """Patches every collaborator with a counting fake; ``crash`` names fail once."""
+
+    def __init__(self, test, crash=()):
+        self.test = test
+        self.crash = set(crash)
+        self.calls = Counter()
+        self.attempts = Counter()
+        self.args = defaultdict(list)
+        self.lock_violations = []
+        self.url_ok = lambda url: True
+        self.wait_results = []
+        self.overview = {}
+        self.thumbnail_error = None
+        self.blog_posts = {}
+        self.descriptions = {}
+        self.stack = contextlib.ExitStack()
+
+    def call(self, name, result=None, **kwargs):
+        if name in BROWSER_CALLS and not self._lock_held():
+            self.lock_violations.append(name)
+        self.attempts[name] += 1
+        # "name" crashes on its first call, "name#n" on its n-th.
+        for key in (name, f"{name}#{self.attempts[name]}"):
+            if key in self.crash:
+                self.crash.discard(key)
+                raise Crash(key)
+        self.calls[name] += 1
+        self.args[name].append(kwargs)
+        return result() if callable(result) else result
+
+    def fake(self, name, result=None):
+        def fn(*args, **kwargs):
+            return self.call(name, (lambda: result(*args, **kwargs)) if callable(result) else result,
+                             args=args, **kwargs)
+        return fn
+
+    def _lock_held(self):
+        try:
+            with state.BrowserLock(blocking=False):
+                return False
+        except state.BrowserBusy:
+            return True
+
+    @contextlib.contextmanager
+    def browser_page(self, headless=True):
+        self.call("browser_page")
+        yield FakePage(self)
+
+    # -- collaborators with side effects on disk ------------------------------
+    def _download_media(self, notebook_url, output_dir, headless=True, sections=()):
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        video, audio = out / "Video Title.mp4", out / "Audio Title.m4a"
+        video.write_bytes(b"video")
+        audio.write_bytes(b"audio")
+        return [str(video), str(audio)]
+
+    def _download_infographic(self, notebook_url, output_dir, headless=True):
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        png = out / "Infographic Title.png"
+        png.write_bytes(b"png")
+        return png
+
+    @staticmethod
+    def _render(*args):
+        out = Path(args[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"jpeg")
+        return out
+
+    @staticmethod
+    def _mp3(src, dst, title, artwork):
+        Path(dst).write_bytes(b"mp3")
+        return 12345, 1800
+
+    def _wait(self, *args, **kwargs):
+        if not self.wait_results:
+            return True
+        return self.wait_results.pop(0)
+
+    def _thumbnail(self, video_id, image):
+        if self.thumbnail_error:
+            raise self.thumbnail_error
+
+    def _get_description(self, video_id):
+        return self.descriptions.get(video_id, DESCRIPTION)
+
+    def _update_description(self, video_id, text):
+        self.descriptions[video_id] = text
+
+    def __enter__(self):
+        tmp = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.root = Path(tmp)
+        f = self.fake
+        p = mock.patch.object
+        n_video = Counter()
+
+        def upload_private(video, title, description, tags):
+            n_video["n"] += 1
+            return f"vid{n_video['n']}"
+
+        patches = [
+            p(state, "DATA_DIR", self.root / "data"),
+            p(state, "PAPERS_DIR", self.root / "data" / "papers"),
+            p(pipeline, "UPLOADS_DIR", self.root / "uploads"),
+            p(pipeline, "SETTLE_SECONDS", 0),
+            p(pipeline, "_now", lambda: STAGED_AT),
+            p(pipeline, "_browser_page", self.browser_page),
+            p(pipeline, "_ghost_client", lambda: FakeGhost(self)),
+            p(pipeline, "url_resolves", f("url_resolves", lambda url: self.url_ok(url))),
+            p(pipeline.dair, "fetch_latest_week", f("fetch_latest_week", WEEK)),
+            p(pipeline.select, "select_papers", f("select_papers", SELECTION)),
+            p(pipeline.create, "create_notebook",
+              f("create_notebook", lambda title, **k: f"https://notebook.google.com/notebook/nb{self.calls['create_notebook']}")),
+            p(pipeline.sources, "add_source_urls", f("add_source_urls", lambda page, urls, **k: len(urls))),
+            p(pipeline.sources, "discover_sources", f("discover_sources", 10)),
+            p(pipeline.sources, "wait_for_sources_ready", f("wait_for_sources_ready", True)),
+            p(pipeline.brief, "extract_material", f("extract_material", "material " * 400)),
+            p(pipeline.brief, "write_brief", f("write_brief", lambda chosen, material, recent: make_brief(chosen.title))),
+            p(pipeline.generation, "trigger_video_overview", f("trigger_video_overview")),
+            p(pipeline.generation, "trigger_audio_overview", f("trigger_audio_overview")),
+            p(pipeline.generation, "trigger_infographic", f("trigger_infographic")),
+            p(pipeline.generation, "wait_for_overviews", f("wait_for_overviews", self._wait)),
+            p(pipeline.generation, "overview_status", f("overview_status", lambda page: self.overview)),
+            p(pipeline.download, "download_all_media", f("download_all_media", self._download_media)),
+            p(pipeline.download, "download_infographic", f("download_infographic", self._download_infographic)),
+            p(pipeline.art, "render_thumbnail", f("render_thumbnail", self._render)),
+            p(pipeline.art, "render_episode_art", f("render_episode_art", self._render)),
+            p(pipeline.art, "render_blog_header", f("render_blog_header", self._render)),
+            p(pipeline.media, "to_podcast_mp3", f("to_podcast_mp3", self._mp3)),
+            p(pipeline.storage, "upload",
+              f("upload", lambda container, blob, path, content_type, **k: f"https://x/{container}/{blob}")),
+            p(pipeline.storage, "staging_link", f("staging_link", lambda blob, hours=96: f"https://sas/{blob}")),
+            p(pipeline.yt, "upload_private", f("upload_private", upload_private)),
+            p(pipeline.yt, "set_thumbnail", f("set_thumbnail", self._thumbnail)),
+            p(pipeline.yt, "ensure_playlist", f("ensure_playlist", "PL1")),
+            p(pipeline.yt, "add_to_playlist", f("add_to_playlist", lambda pl, vid: f"item-{vid}")),
+            p(pipeline.yt, "get_description", f("get_description", self._get_description)),
+            p(pipeline.yt, "update_description", f("update_description", self._update_description)),
+            p(pipeline.feed, "publish_feed", f("publish_feed", "https://x/podcast/feed.xml")),
+            p(pipeline.approval, "new_unique_code",
+              f("new_unique_code", lambda: f"CODE{self.calls['new_unique_code'] + 1:02d}")),
+        ]
+        for patch in patches:
+            self.stack.enter_context(patch)
+        self.stack.enter_context(mock.patch.dict(os.environ, {"GHOST_URL": "https://blog.example.com"}))
+        os.environ.pop("SPOTIFY_SHOW_URL", None)
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        return self
+
+    def __exit__(self, *exc):
+        self.stack.close()
+
+
+# Creations that must happen exactly once per episode, whatever crashes in between.
+CREATIONS = {
+    "create_notebook": 2,
+    "add_source_urls": 3,  # alpha: paper + code URL, beta: paper
+    "discover_sources": 2,
+    "trigger_video_overview": 2,
+    "trigger_audio_overview": 2,
+    "trigger_infographic": 2,
+    "upload": 8,  # 4 fixed blobs per episode
+    "upload_private": 2,
+    "add_to_playlist": 2,
+    "upload_image": 2,
+    "create_draft": 2,
+    "extract_material": 2,  # not a creation, but six slow browser questions: never asked twice
+}
+CRASH_POINTS = (
+    "fetch_latest_week", "select_papers", "browser_page", "create_notebook", "url_resolves",
+    "add_source_urls", "discover_sources", "wait_for_sources_ready", "extract_material",
+    "write_brief", "trigger_video_overview", "trigger_audio_overview", "trigger_infographic",
+    "wait_for_overviews", "download_all_media", "download_infographic", "render_thumbnail",
+    "render_episode_art", "render_blog_header", "to_podcast_mp3", "upload", "upload_private",
+    "set_thumbnail", "ensure_playlist", "add_to_playlist", "upload_image", "create_draft",
+    "new_unique_code", "staging_link",
+    # crashes part-way through a step that creates several things
+    "add_source_urls#2", "upload#2", "upload#4", "trigger_infographic#2", "browser_page#2",
+)
+
+
+class RunWeekTests(unittest.TestCase):
+    def test_full_run_stages_both_episodes_and_saves_requests(self):
+        with Harness(self) as h:
+            episodes = pipeline.run_week(NOW)
+            self.assertEqual([ep.slug for ep in episodes], [SLUG1, SLUG2])
+            for name, count in CREATIONS.items():
+                self.assertEqual(h.calls[name], count, name)
+            self.assertEqual(h.lock_violations, [])
+            codes = set()
+            for slug in (SLUG1, SLUG2):
+                ep = load_episode(slug)
+                self.assertEqual(ep.status, "staged")
+                self.assertEqual([s for s in pipeline.STEPS if s in ep.completed], list(pipeline.STEPS))
+                self.assertEqual(ep.mp3_bytes, 12345)
+                self.assertEqual(ep.duration_s, 1800)
+                self.assertTrue(ep.why_picked)
+                self.assertTrue(ep.approval_code)
+                codes.add(ep.approval_code)
+                self.assertTrue(ep.video_id and ep.playlist_item_id and ep.ghost_post_id and ep.ghost_updated_at)
+                self.assertEqual(set(ep.staged_blobs), set(approval.PROMOTE_FILES))
+                self.assertEqual(ep.staged_blobs["episode-art.jpg"], f"{slug}/episode-art.jpg")
+                self.assertTrue(ep.notebook_url and ep.notebook_title)
+                saved = (h.root / "uploads" / slug / "approval-request.txt").read_text()
+                self.assertIn(f"approve {ep.approval_code}", saved)
+                self.assertEqual(saved, pipeline.request_text(ep))
+            self.assertEqual(len(codes), 2)
+            for kw in h.args["upload"]:
+                self.assertEqual(kw["args"][0], pipeline.storage.STAGING)
+            week = state.load_week(WEEK.id)
+            self.assertEqual(week.selected_slugs, [SLUG1, SLUG2])
+
+    def test_slots_and_slugs_follow_the_schedule(self):
+        with Harness(self):
+            pipeline.run_week(NOW)
+            ep1, ep2 = load_episode(SLUG1), load_episode(SLUG2)
+        self.assertEqual(datetime.fromisoformat(ep1.slot_iso), datetime(2026, 12, 15, 10, 0, tzinfo=IST))
+        self.assertEqual(datetime.fromisoformat(ep2.slot_iso), datetime(2026, 12, 18, 10, 0, tzinfo=IST))
+        self.assertEqual(ep1.week_id, WEEK.id)
+
+    def test_research_uses_deep_research_mode_and_timeout(self):
+        with Harness(self) as h:
+            pipeline.run_week(NOW)
+        for kw in h.args["discover_sources"]:
+            self.assertEqual(kw["research_mode"], pipeline.sources.PAPER_RESEARCH_MODE)
+            self.assertEqual(kw["timeout_seconds"], pipeline.sources.PAPER_RESEARCH_TIMEOUT_SECONDS)
+
+    def test_audio_deep_dive_uses_longest_length_and_brief_formats(self):
+        with Harness(self) as h:
+            pipeline.run_week(NOW)
+        self.assertEqual(h.args["trigger_audio_overview"][0]["audio_length"],
+                         pipeline.generation.AUDIO_LENGTH_LONGEST)
+        self.assertEqual(h.args["trigger_video_overview"][0]["video_format"], "Explainer")
+
+    def test_week_already_processed_is_a_no_op(self):
+        with Harness(self) as h:
+            pipeline.run_week(NOW)
+            before = Counter(h.calls)
+            result = pipeline.run_week(NOW + timedelta(hours=8))
+            self.assertEqual(result, [])
+            diff = {k: h.calls[k] - before[k] for k in h.calls if h.calls[k] != before[k]}
+            self.assertEqual(diff, {"fetch_latest_week": 1})
+
+    def test_crash_at_any_step_then_rerun_creates_everything_once(self):
+        for point in CRASH_POINTS:
+            with self.subTest(crash=point), Harness(self, crash={point}) as h:
+                with self.assertRaises(Exception):
+                    pipeline.run_week(NOW)
+                self.assertNotIn(point, h.crash, "the crash was never reached")
+                pipeline.run_week(NOW)
+                for name, count in CREATIONS.items():
+                    self.assertEqual(h.calls[name], count, f"{name} after a crash at {point}")
+                self.assertEqual(h.calls["select_papers"], 1)
+                for slug in (SLUG1, SLUG2):
+                    self.assertEqual(load_episode(slug).status, "staged")
+                self.assertEqual(h.lock_violations, [])
+
+    def test_one_episode_failing_does_not_stop_the_other(self):
+        with Harness(self, crash={"extract_material"}) as h:
+            with self.assertRaises(pipeline.PipelineError) as ctx:
+                pipeline.run_week(NOW)
+            self.assertIn(SLUG1, str(ctx.exception))
+            self.assertEqual(load_episode(SLUG1).status, "planned")
+            self.assertEqual(load_episode(SLUG2).status, "staged")
+            self.assertEqual(h.calls["create_draft"], 1)
+
+    def test_dry_run_creates_nothing(self):
+        with Harness(self) as h:
+            planned = pipeline.run_week(NOW, dry_run=True)
+            self.assertEqual([ep.slug for ep in planned], [SLUG1, SLUG2])
+            self.assertEqual(state.all_episodes(), [])
+            for name in CREATIONS:
+                self.assertEqual(h.calls[name], 0, name)
+            self.assertEqual(h.calls["browser_page"], 0)
+            # the real run reuses the saved selection instead of asking Claude again
+            pipeline.run_week(NOW)
+            self.assertEqual(h.calls["select_papers"], 1)
+
+    def test_dead_paper_url_falls_back_to_the_dair_link(self):
+        with Harness(self) as h:
+            h.url_ok = lambda url: url != BETA_URL
+            pipeline.run_week(NOW)
+            added = [kw["args"][1] for kw in h.args["add_source_urls"]]
+            self.assertIn(["https://example.org/beta.pdf"], added)
+            self.assertNotIn([BETA_URL], added)
+            self.assertEqual(load_episode(SLUG2).paper_url, "https://example.org/beta.pdf")
+
+    def test_dead_paper_url_without_fallback_is_skipped(self):
+        with Harness(self) as h:
+            h.url_ok = lambda url: url != ALPHA_URL
+            pipeline.run_week(NOW)
+            added = [u for kw in h.args["add_source_urls"] for u in kw["args"][1]]
+            self.assertNotIn(ALPHA_URL, added)
+            self.assertIn(CODE_URL, added)
+            self.assertEqual(h.calls["discover_sources"], 2)
+
+    def test_thumbnail_refusal_is_not_fatal(self):
+        with Harness(self) as h:
+            h.thumbnail_error = HttpError(mock.Mock(status=403, reason="Forbidden"), b"forbidden")
+            pipeline.run_week(NOW)
+            ep = load_episode(SLUG1)
+            self.assertEqual(ep.status, "staged")
+            self.assertIn("thumbnail", ep.failures)
+            text = (h.root / "uploads" / SLUG1 / "approval-request.txt").read_text()
+            self.assertIn("thumbnail", text.lower())
+
+    def test_ghost_draft_body_order_tags_excerpt_and_feature_image(self):
+        with Harness(self) as h:
+            pipeline.run_week(NOW)
+            draft = h.args["create_draft"][0]
+            html = draft["html"]
+            positions = [
+                html.index(ghost.TAKE_PLACEHOLDER),
+                html.index("<iframe"),
+                html.index("https://www.youtube.com/embed/vid1"),
+                html.index("<audio controls"),
+                html.index(BLOG_HTML),
+                html.index(DISCLOSURE),
+                html.index(CREDIT_LINE),
+            ]
+            self.assertEqual(positions, sorted(positions))
+            audio = pipeline.storage.public_url(f"episodes/{SLUG1}/audio.mp3")
+            self.assertIn(f'src="{audio}"', html)
+            self.assertIn(f"paper-to-practice-{SLUG1}", draft["tags"])
+            self.assertIn("Paper to Practice", draft["tags"])
+            self.assertLessEqual(len(draft["excerpt"]), 300)
+            self.assertEqual(draft["feature_image"], "https://blog.example.com/content/images/header.jpg")
+            self.assertEqual(Path(h.args["upload_image"][0]["path"]).name, "blog-header.jpg")
+
+    def test_description_links_the_playlist_or_spotify(self):
+        with Harness(self) as h:
+            pipeline.run_week(NOW)
+            desc = h.args["upload_private"][0]["args"][2]
+            self.assertIn("https://www.youtube.com/playlist?list=PL1", desc)
+            self.assertLess(desc.index("playlist?list=PL1"), desc.index(CREDIT_LINE))
+            saved = Brief.model_validate_json(
+                (h.root / "uploads" / SLUG1 / "brief.json").read_text())
+            self.assertEqual(saved.yt_description, desc)
+        with Harness(self) as h:
+            os.environ["SPOTIFY_SHOW_URL"] = "https://open.spotify.com/show/abc"
+            pipeline.run_week(NOW)
+            desc = h.args["upload_private"][0]["args"][2]
+            self.assertIn("https://open.spotify.com/show/abc", desc)
+            self.assertNotIn("playlist?list=", desc)
+
+    def test_late_staging_moves_the_slot_but_not_the_slug(self):
+        with Harness(self):
+            with mock.patch.object(pipeline, "_now", lambda: datetime(2026, 12, 16, 9, 0, tzinfo=IST)):
+                pipeline.run_week(NOW)
+            ep1 = load_episode(SLUG1)
+        slot = datetime.fromisoformat(ep1.slot_iso)
+        self.assertGreater(slot, datetime(2026, 12, 16, 9, 0, tzinfo=IST))
+        self.assertNotEqual(slot, datetime(2026, 12, 18, 10, 0, tzinfo=IST))  # ep2 keeps Friday
+        self.assertEqual(ep1.slug, SLUG1)
+
+    def test_generation_failure_is_retried_once(self):
+        with Harness(self) as h:
+            h.wait_results = [False, True]
+            h.overview = {"video": {"failed": True}, "audio": {}, "infographic": {}}
+            pipeline.run_week(NOW)
+            self.assertEqual(h.calls["trigger_video_overview"], 3)
+            self.assertEqual(load_episode(SLUG1).failures.get("video"), 1)
+            self.assertEqual(load_episode(SLUG1).status, "staged")
+
+    def test_second_generation_failure_stops_the_episode(self):
+        with Harness(self) as h:
+            h.wait_results = [False, False]
+            h.overview = {"video": {"failed": True}, "audio": {}, "infographic": {}}
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline.run_week(NOW)
+            ep = load_episode(SLUG1)
+            self.assertEqual(ep.status, "failed")
+            self.assertEqual(h.calls["trigger_video_overview"], 3)
+            pipeline.run_week(NOW)  # a re-run never re-triggers a stopped episode
+            self.assertEqual(h.calls["trigger_video_overview"], 3)
+
+    def test_wait_timeout_without_failure_retriggers_nothing(self):
+        with Harness(self) as h:
+            h.wait_results = [False]
+            h.overview = {"video": {"generating": True}, "audio": {}, "infographic": {}}
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline.run_week(NOW)
+            self.assertEqual(h.calls["trigger_video_overview"], 2)
+            pipeline.run_week(NOW)
+            self.assertEqual(h.calls["trigger_video_overview"], 2)
+            self.assertEqual(load_episode(SLUG1).status, "staged")
+
+
+def published_ep(slug, slot, status="published", **kw):
+    data = dict(slug=slug, week_id="2026-11-30", paper_title=f"Paper {slug}",
+                paper_url="https://arxiv.org/abs/2611.00001", slot_iso=slot.isoformat(),
+                status=status, video_id=f"v-{slug}", ghost_post_id=f"p-{slug}",
+                mp3_bytes=100, duration_s=60.0)
+    data.update(kw)
+    return EpisodeState(**data)
+
+
+class PublishAndLinkTests(unittest.TestCase):
+    def test_publish_due_marks_due_approved_and_publishes_the_feed(self):
+        with Harness(self) as h:
+            save_episode(published_ep("a", NOW - timedelta(hours=1), status="approved"))
+            save_episode(published_ep("b", NOW + timedelta(days=2), status="approved"))
+            save_episode(published_ep("c", NOW - timedelta(days=3), status="staged"))
+            self.assertEqual(pipeline.publish_due(NOW), ["a"])
+            self.assertEqual(h.calls["publish_feed"], 1)
+            self.assertEqual(load_episode("a").status, "published")
+            self.assertEqual(load_episode("b").status, "approved")
+            self.assertEqual(load_episode("c").status, "staged")
+            self.assertEqual(pipeline.publish_due(NOW), [])  # idempotent
+            self.assertEqual(h.calls["publish_feed"], 1)
+
+    def test_publish_due_does_nothing_when_nothing_is_due(self):
+        with Harness(self) as h:
+            save_episode(published_ep("b", NOW + timedelta(days=2), status="approved"))
+            self.assertEqual(pipeline.publish_due(NOW), [])
+            self.assertEqual(h.calls["publish_feed"], 0)
+
+    def test_publish_due_keeps_status_when_the_feed_upload_fails(self):
+        with Harness(self, crash={"publish_feed"}):
+            save_episode(published_ep("a", NOW - timedelta(hours=1), status="approved"))
+            with self.assertRaises(Crash):
+                pipeline.publish_due(NOW)
+            self.assertEqual(load_episode("a").status, "approved")
+            self.assertEqual(pipeline.publish_due(NOW), ["a"])
+
+    def test_link_blogs_links_once_and_never_writes_ghost(self):
+        with Harness(self) as h:
+            save_episode(published_ep("a", NOW - timedelta(days=1)))
+            save_episode(published_ep("b", NOW - timedelta(days=1)))
+            h.blog_posts = {"paper-to-practice-a": [{"url": "https://blog.example.com/a/"}]}
+            self.assertEqual(pipeline.link_blogs(NOW), ["a"])
+            ep = load_episode("a")
+            self.assertEqual(ep.blog_url, "https://blog.example.com/a/")
+            desc = h.descriptions["v-a"]
+            self.assertEqual(desc.count("Read the blog: https://blog.example.com/a/"), 1)
+            self.assertLess(desc.index("Read the blog"), desc.index(CREDIT_LINE))
+            self.assertEqual(h.calls["publish_feed"], 1)
+            self.assertIsNone(load_episode("b").blog_url)
+            self.assertEqual(h.calls["upload_image"] + h.calls["create_draft"], 0)
+
+            self.assertEqual(pipeline.link_blogs(NOW), [])
+            self.assertEqual(h.calls["update_description"], 1)
+            self.assertEqual(h.calls["publish_feed"], 1)
+            self.assertEqual(h.descriptions["v-a"].count("Read the blog"), 1)
+
+    def test_link_blogs_skips_the_feed_for_an_episode_not_yet_due(self):
+        with Harness(self) as h:
+            save_episode(published_ep("a", NOW + timedelta(days=1), status="approved"))
+            h.blog_posts = {"paper-to-practice-a": [{"url": "https://blog.example.com/a/"}]}
+            self.assertEqual(pipeline.link_blogs(NOW), ["a"])
+            self.assertEqual(h.calls["publish_feed"], 0)
+            self.assertEqual(h.calls["update_description"], 1)
+
+    def test_link_blogs_retries_the_feed_after_a_failure(self):
+        with Harness(self, crash={"publish_feed"}) as h:
+            save_episode(published_ep("a", NOW - timedelta(days=1)))
+            h.blog_posts = {"paper-to-practice-a": [{"url": "https://blog.example.com/a/"}]}
+            with self.assertRaises(Crash):
+                pipeline.link_blogs(NOW)
+            pipeline.link_blogs(NOW)
+            self.assertEqual(h.calls["publish_feed"], 1)
+            self.assertEqual(h.calls["update_description"], 1)
+
+    def test_link_blogs_ignores_a_non_https_url(self):
+        with Harness(self) as h:
+            save_episode(published_ep("a", NOW - timedelta(days=1)))
+            h.blog_posts = {"paper-to-practice-a": [{"url": "javascript:alert(1)"}]}
+            self.assertEqual(pipeline.link_blogs(NOW), [])
+            self.assertIsNone(load_episode("a").blog_url)
+
+
+class HasWorkAndCleanupTests(unittest.TestCase):
+    def test_has_work_for_a_new_week_then_not_after_processing(self):
+        with Harness(self):
+            self.assertTrue(pipeline.has_work(NOW))
+            pipeline.run_week(NOW)
+            self.assertFalse(pipeline.has_work(NOW))
+
+    def test_has_work_for_an_unfinished_episode_even_when_dair_is_down(self):
+        with Harness(self, crash={"extract_material"}):
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline.run_week(NOW)
+            with mock.patch.object(pipeline.dair, "fetch_latest_week", side_effect=OSError("down")):
+                self.assertTrue(pipeline.has_work(NOW))
+
+    def test_has_work_false_when_dair_is_down_and_nothing_is_unfinished(self):
+        with Harness(self):
+            with mock.patch.object(pipeline.dair, "fetch_latest_week", side_effect=OSError("down")):
+                self.assertFalse(pipeline.has_work(NOW))
+
+    def test_cleanup_deletes_media_only_for_old_published_episodes(self):
+        with Harness(self) as h:
+            old = published_ep("old", NOW - timedelta(days=31))
+            recent = published_ep("recent", NOW - timedelta(days=10))
+            approved_old = published_ep("approved-old", NOW - timedelta(days=40), status="approved")
+            keep_names = ("brief.json", "episode-art.jpg", "blog-header.jpg", "infographic.png",
+                          "thumbnail.jpg", "approval-request.txt", "chosen.json")
+            media_names = ("video.mp4", "audio.mp3", "audio-source.m4a")
+            for ep in (old, recent, approved_old):
+                save_episode(ep)
+                d = h.root / "uploads" / ep.slug
+                (d / "_downloads").mkdir(parents=True)
+                (d / "_downloads" / "x.mp4").write_bytes(b"x")
+                for name in keep_names + media_names:
+                    (d / name).write_bytes(b"x")
+            removed = pipeline.cleanup_local(NOW)
+            old_dir = h.root / "uploads" / "old"
+            self.assertEqual({p.name for p in removed}, set(media_names) | {"_downloads"})
+            for name in media_names:
+                self.assertFalse((old_dir / name).exists())
+            self.assertFalse((old_dir / "_downloads").exists())
+            for name in keep_names:
+                self.assertTrue((old_dir / name).exists(), name)
+            for slug in ("recent", "approved-old"):
+                for name in media_names:
+                    self.assertTrue((h.root / "uploads" / slug / name).exists())
+            self.assertEqual(load_episode("old").status, "published")  # state untouched
+
+
+class UrlCheckTests(unittest.TestCase):
+    def test_status_codes(self):
+        def resp(code):
+            return mock.Mock(status_code=code, close=mock.Mock())
+        with mock.patch.object(pipeline.requests, "head", return_value=resp(200)):
+            self.assertTrue(pipeline.url_resolves("https://arxiv.org/abs/1"))
+        with mock.patch.object(pipeline.requests, "head", return_value=resp(301)):
+            self.assertTrue(pipeline.url_resolves("https://arxiv.org/abs/1"))
+        with mock.patch.object(pipeline.requests, "head", return_value=resp(404)):
+            self.assertFalse(pipeline.url_resolves("https://arxiv.org/abs/1"))
+        with mock.patch.object(pipeline.requests, "head", return_value=resp(405)), \
+                mock.patch.object(pipeline.requests, "get", return_value=resp(200)):
+            self.assertTrue(pipeline.url_resolves("https://arxiv.org/abs/1"))
+        with mock.patch.object(pipeline.requests, "head",
+                               side_effect=pipeline.requests.RequestException("x")):
+            self.assertFalse(pipeline.url_resolves("https://arxiv.org/abs/1"))
+        self.assertFalse(pipeline.url_resolves("ftp://example.com/x"))
+
+
+class ExcerptTests(unittest.TestCase):
+    def test_excerpt_is_cut_on_a_word_boundary(self):
+        text = ("word " * 100).strip()
+        out = pipeline.excerpt(text)
+        self.assertLessEqual(len(out), 300)
+        self.assertTrue(out.endswith("…"))
+        self.assertTrue(out[:-1].endswith("word"))
+        self.assertEqual(pipeline.excerpt("short one"), "short one")
+
+
+if __name__ == "__main__":
+    unittest.main()
