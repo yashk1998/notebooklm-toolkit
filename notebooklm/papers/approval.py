@@ -258,9 +258,10 @@ def _validate(ep: state.EpisodeState, take: str | None, now: datetime):
         current = yt.get_description(ep.video_id)
         base = _without_take(current, ep.take)  # a take an earlier run already put there
         description = f"{_youtube_text(take)}\n\n{base}".rstrip("\n")
-        if len(description) > yt.MAX_DESCRIPTION:
-            over = len(description) - yt.MAX_DESCRIPTION
-            return _refuse(f"your take is too long for the YouTube description by {over} characters; "
+        if yt.description_bytes(description) > yt.MAX_DESCRIPTION:
+            over = yt.description_bytes(description) - yt.MAX_DESCRIPTION
+            return _refuse(f"your take is too long for the YouTube description by {over} bytes "
+                           "(YouTube counts UTF-8 bytes: a dash or curly quote takes 3); "
                            "shorten it and reply again. Nothing was changed.")
         if ep.ghost_post_id and ep.ghost_updated_at:
             ghost_client = _ghost_client()  # fail now, not after the video is scheduled

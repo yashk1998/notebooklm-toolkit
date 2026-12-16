@@ -294,6 +294,15 @@ class RefusalTests(ApprovalBase):
         self.assertEqual(self.names(), ["get_description"])  # read only
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
 
+    def test_take_is_measured_in_utf8_bytes(self):
+        self.save()
+        take = "\u201cWorth it\u201d\u2014really. " * 210  # under 5,000 chars, over 5,000 bytes with the base
+        self.assertLess(len(take + "\n\n" + BASE_DESC), 5000)
+        out = approval.approve(CODE, take, BEFORE)
+        self.assertTrue(out.startswith(approval.REFUSED), out)
+        self.assertIn("bytes", out)
+        self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
+
     def test_naive_now_rejected(self):
         self.save()
         with self.assertRaises(ValueError):

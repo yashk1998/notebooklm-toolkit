@@ -315,6 +315,25 @@ class DescriptionTests(YtTestBase):
         self.assertTrue(text.startswith(sent))
         self.assertEqual(text[len(sent)], "\n")
 
+    def test_limit_is_utf8_bytes_and_the_cut_is_on_a_line_boundary(self):
+        # 2000 chars but ~5,000+ bytes: each em dash and curly quote is 3 bytes in UTF-8.
+        line = "The paper\u2014in short\u2014says \u201cyes\u201d."
+        text = "\n".join(line for _ in range(160))
+        self.assertLess(len(text), 5000)
+        self.assertGreater(len(text.encode("utf-8")), 5000)
+        clipped = yt._clip_description(text)
+        self.assertLessEqual(len(clipped.encode("utf-8")), 5000)
+        self.assertTrue(text.startswith(clipped))
+        self.assertEqual(text[len(clipped)], "\n")
+
+    def test_hard_cut_never_splits_a_character(self):
+        clipped = yt._clip_description("\u2014" * 2000)  # one 6,000-byte line
+        self.assertLessEqual(len(clipped.encode("utf-8")), 5000)
+        self.assertEqual(clipped, "\u2014" * 1666)
+
+    def test_description_bytes(self):
+        self.assertEqual(yt.description_bytes("a\u2014\u201c"), 7)
+
     def test_short_description_untouched(self):
         self.assertEqual(yt._clip_description("short"), "short")
 

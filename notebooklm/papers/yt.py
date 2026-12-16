@@ -22,7 +22,7 @@ from notebooklm.youtube import get_youtube_service, upload_video
 PLAYLIST_TITLE = "Paper to Practice"
 CATEGORY_ID = "28"
 MAX_TITLE = 100
-MAX_DESCRIPTION = 5000
+MAX_DESCRIPTION = 5000  # bytes of UTF-8, not characters (an em dash or curly quote is 3)
 # Status fields videos.update must carry over, since it replaces the whole part.
 # containsSyntheticMedia is not among them: videos.list may not return it (live 2026-12-16),
 # so every status update sets it explicitly (``_with_synthetic_flag``).
@@ -39,16 +39,34 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _clip_description(text: str) -> str:
-    """Fit YouTube's 5,000-char limit, cutting at the last line boundary."""
-    if len(text) <= MAX_DESCRIPTION:
+def description_bytes(text: str) -> int:
+    """Length as YouTube counts it for the description limit: UTF-8 bytes."""
+    return len(text.encode("utf-8"))
+
+
+def clip_to_bytes(text: str, limit: int) -> str:
+    """The longest run of whole lines from the top of ``text`` that fits ``limit`` UTF-8 bytes.
+
+    When not even the first line fits, it is cut at the last whole character that fits.
+    """
+    if description_bytes(text) <= limit:
         return text
-    head = text[:MAX_DESCRIPTION]
-    # Cut at a newline only when the next char really starts a new line.
-    if text[MAX_DESCRIPTION] == "\n":
+    kept, size = [], 0
+    for index, line in enumerate(text.split("\n")):
+        add = description_bytes(line) + (1 if index else 0)
+        if size + add > limit:
+            break
+        kept.append(line)
+        size += add
+    head = "\n".join(kept)
+    if head.strip():
         return head
-    cut = head.rfind("\n")
-    return head[:cut] if cut > 0 else head
+    return text.encode("utf-8")[:limit].decode("utf-8", "ignore")
+
+
+def _clip_description(text: str) -> str:
+    """Fit YouTube's 5,000-byte description limit, cutting at a line boundary."""
+    return clip_to_bytes(text, MAX_DESCRIPTION)
 
 
 def _get_video(youtube, video_id: str, part: str) -> dict:

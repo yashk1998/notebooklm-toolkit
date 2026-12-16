@@ -637,6 +637,18 @@ class RunWeekTests(unittest.TestCase):
             self.assertEqual(ep.ghost_feature_image, "https://blog.example.com/content/images/blog-header.jpg")
             self.assertEqual(ep.ghost_infographic_url, "https://blog.example.com/content/images/infographic.jpg")
 
+    def test_closing_block_fits_the_byte_limit_with_multibyte_text(self):
+        line = "\u201cRouting\u201d cuts cost\u2014a lot\u2014for agents."
+        body = "\n".join(f"{i:03d} {line}" for i in range(105))
+        self.assertLess(len(body), 5000)
+        self.assertGreater(len(body.encode("utf-8")), 5000)
+        out = pipeline.with_series_link(body + f"\n\n{CREDIT_LINE}\n\n{DISCLOSURE}", "PL1")
+        self.assertLessEqual(len(out.encode("utf-8")), pipeline.yt.MAX_DESCRIPTION)
+        self.assertTrue(out.endswith(f"{CREDIT_LINE}\n\n{DISCLOSURE}"))
+        self.assertTrue(out.startswith("000 "))
+        kept = out.split("\n\n" + pipeline.PLAYLIST_PREFIX)[0]
+        self.assertTrue(kept.endswith("agents."), kept[-40:])  # cut on a line boundary
+
     def test_series_link_never_pushes_out_the_credit_or_disclosure(self):
         desc = long_description()
         self.assertGreaterEqual(len(desc), 4980)

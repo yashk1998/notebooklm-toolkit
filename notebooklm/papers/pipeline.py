@@ -785,7 +785,8 @@ def _with_closing_block(description: str, series_line: str | None = None,
 
     Existing copies of those lines are pulled out of ``description`` and the block is rebuilt
     (a given ``series_line``/``blog_line`` replaces the existing one). When the result would
-    pass YouTube's limit the body is trimmed on a line boundary; the block is never trimmed.
+    pass YouTube's limit (5,000 UTF-8 bytes) the body is trimmed on a line boundary; the block
+    is never trimmed.
     The body's top (where approval puts Yash's take) is always kept. Idempotent.
     """
     series, blog, body_lines = series_line, blog_line, []
@@ -801,11 +802,9 @@ def _with_closing_block(description: str, series_line: str | None = None,
         body_lines.append(ln)
     tail = "\n\n".join([x for x in (series, blog) if x] + [CREDIT_LINE, DISCLOSURE])
     body = re.sub(r"\n{3,}", "\n\n", "\n".join(body_lines)).strip()
-    room = yt.MAX_DESCRIPTION - len(tail) - 2
-    if len(body) > room:
-        cut = body[:room]
-        newline = cut.rfind("\n")
-        body = (cut[:newline] if newline > 0 else cut).rstrip()
+    room = yt.MAX_DESCRIPTION - yt.description_bytes(tail) - 2  # YouTube counts UTF-8 bytes
+    if yt.description_bytes(body) > room:
+        body = yt.clip_to_bytes(body, room).rstrip()
     return f"{body}\n\n{tail}" if body else tail
 
 
@@ -922,7 +921,7 @@ def _stage(ep: EpisodeState) -> None:
         _save(ep)
 
     if not ep.video_id:
-        if DISCLOSURE not in description or len(description) > yt.MAX_DESCRIPTION:
+        if DISCLOSURE not in description or yt.description_bytes(description) > yt.MAX_DESCRIPTION:
             raise RuntimeError("the YouTube description lost the AI disclosure or is over the limit; "
                                "nothing was uploaded")
         refused = []
@@ -1271,7 +1270,7 @@ def link_blogs(now: datetime | None = None) -> list[str]:
             if line not in current:
                 # Trims the body (never the take at its top or the closing block) to make room.
                 updated = _with_closing_block(current, blog_line=line)
-                if DISCLOSURE not in updated or len(updated) > yt.MAX_DESCRIPTION:
+                if DISCLOSURE not in updated or yt.description_bytes(updated) > yt.MAX_DESCRIPTION:
                     raise RuntimeError(f"{ep.slug}: the description with the blog link lost the "
                                        "AI disclosure or is over the limit; nothing was changed")
                 yt.update_description(ep.video_id, updated)
