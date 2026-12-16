@@ -933,9 +933,11 @@ class CliTests(unittest.TestCase):
     def cli(self, *argv):
         from cli import papers as cli_papers
 
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["papers.py", *argv]):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                mock.patch.object(sys, "argv", ["papers.py", *argv]):
             code = cli_papers.main()
+        self.err = err.getvalue()
         return code, out.getvalue()
 
     def test_precheck_exit_codes(self):
@@ -994,7 +996,7 @@ class CliTests(unittest.TestCase):
             save_episode(published_ep("a", NOW))
             code, out = self.cli("request", "a")
         self.assertEqual(code, 1)
-        self.assertIn("published", out)
+        self.assertIn("published", self.err)
 
     def test_run_prints_one_line_per_credential_problem_and_exits_1(self):
         problems = ["NotebookLM login expired: run: python run.py cli/auth.py reauth",
@@ -1003,14 +1005,42 @@ class CliTests(unittest.TestCase):
             code, out = self.cli("run")
         self.assertEqual(code, 1)
         for line in problems:
-            self.assertIn(line + "\n", out)
-        self.assertIn("Nothing was created", out)
+            self.assertIn(line + "\n", self.err)
+        self.assertIn("Nothing was created", self.err)
+        self.assertEqual(out, "")
 
     def test_run_reports_failure_with_exit_1(self):
         with mock.patch.object(pipeline, "run_week", side_effect=pipeline.PipelineError("boom")):
             code, out = self.cli("run")
         self.assertEqual(code, 1)
-        self.assertIn("boom", out)
+        self.assertIn("boom", self.err)
+        self.assertNotIn("Traceback", self.err)
+
+    def test_unexpected_errors_are_one_clean_line_on_stderr(self):
+        cases = {
+            ("approve", "ABC"): (pipeline.approval, "approve"),
+            ("skip", "ABC"): (pipeline.approval, "skip"),
+            ("publish-due",): (pipeline, "publish_due"),
+            ("link-blogs",): (pipeline, "link_blogs"),
+            ("cleanup",): (pipeline, "cleanup_local"),
+            ("run",): (pipeline, "run_week"),
+            ("precheck",): (pipeline, "has_work"),
+        }
+        for argv, (module, name) in cases.items():
+            with self.subTest(argv=argv), mock.patch.object(
+                    module, name, side_effect=RuntimeError("Azure said no\nsecond line")):
+                code, out = self.cli(*argv)
+                self.assertEqual(code, 1)
+                self.assertEqual(self.err.strip().splitlines()[-1], "error: RuntimeError: Azure said no")
+                self.assertNotIn("Traceback", self.err)
+                self.assertNotIn("second line", self.err)
+
+    def test_debug_shows_the_traceback(self):
+        with mock.patch.object(pipeline, "publish_due", side_effect=RuntimeError("nope")):
+            code, _ = self.cli("--debug", "publish-due")
+        self.assertEqual(code, 1)
+        self.assertIn("Traceback", self.err)
+        self.assertIn("error: RuntimeError: nope", self.err)
 
     def test_run_passes_dry_run_and_browser_flags(self):
         with mock.patch.object(pipeline, "run_week", return_value=[]) as run:

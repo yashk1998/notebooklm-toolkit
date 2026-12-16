@@ -10,16 +10,20 @@
     python run.py cli/papers.py link-blogs
     python run.py cli/papers.py precheck              # exit 0 when a run has work, else 1
     python run.py cli/papers.py cleanup
+    python run.py cli/papers.py --debug <command>     # show full tracebacks on errors
 
 ``run`` checks credentials (NotebookLM, YouTube, Ghost, Azure, Claude) first, then
 reads the newest dair-ai week, picks two papers and stages each episode
 (private video, private audio, Ghost draft), then prints its approval request.
 Progress is saved after every step; running it again continues where it stopped.
-Nothing is published until ``approve`` gets a valid code.
+Nothing is published until ``approve`` gets a valid code. Errors go to stderr as one
+line (exit 1); ``--debug`` or ``PAPERS_DEBUG=1`` adds the traceback.
 """
 
 import argparse
+import os
 import sys
+import traceback
 from datetime import datetime
 
 from notebooklm.papers import approval, pipeline, state
@@ -30,20 +34,26 @@ def _now() -> datetime:
     return datetime.now(IST)
 
 
+def _err(text: str) -> None:
+    print(text, file=sys.stderr)
+
+
+def _one_line(error: BaseException) -> str:
+    first = (str(error).strip().splitlines() or [""])[0]
+    return f"{type(error).__name__}: {first}" if first else type(error).__name__
+
+
 def _run(args) -> int:
     try:
         episodes = pipeline.run_week(_now(), headless=not args.show_browser, dry_run=args.dry_run)
-    except KeyboardInterrupt:
-        print("\nInterrupted; run it again to continue where it stopped.")
-        return 130
     except pipeline.PreflightError as error:
         for problem in error.problems:
-            print(problem)
-        print("Nothing was created; fix the above, then run again.")
+            _err(problem)
+        _err("Nothing was created; fix the above, then run again.")
         return 1
-    except Exception as error:
-        print(f"\nPipeline stopped: {error}")
-        print("Fix the cause, then run again: python run.py cli/papers.py run")
+    except pipeline.PipelineError as error:
+        _err(f"Pipeline stopped: {error}")
+        _err("Fix the cause, then run again: python run.py cli/papers.py run")
         return 1
     if not args.dry_run:
         for ep in episodes:
@@ -66,10 +76,10 @@ def _request(args) -> int:
     try:
         ep = state.load_episode(args.slug)
     except FileNotFoundError:
-        print(f"No episode {args.slug!r}.")
+        _err(f"No episode {args.slug!r}.")
         return 1
     if ep.status != "staged":
-        print(f"{ep.slug} is {ep.status}, not awaiting approval; there is no request to send.")
+        _err(f"{ep.slug} is {ep.status}, not awaiting approval; there is no request to send.")
         return 1
     print(pipeline.send_request(ep))
     return 0
@@ -115,6 +125,7 @@ def _cleanup(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Paper to Practice weekly pipeline")
+    parser.add_argument("--debug", action="store_true", help="Show full tracebacks on errors")
     sub = parser.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", help="Plan the newest week and stage its episodes (resumable)")
@@ -145,7 +156,16 @@ def main() -> int:
     sub.add_parser("cleanup", help="Delete local media 30 days after publication").set_defaults(fn=_cleanup)
 
     args = parser.parse_args()
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except KeyboardInterrupt:
+        _err("Interrupted; run the command again to continue where it stopped.")
+        return 130
+    except Exception as error:
+        if args.debug or os.getenv("PAPERS_DEBUG"):
+            traceback.print_exc()
+        _err(f"error: {_one_line(error)}")
+        return 1
 
 
 if __name__ == "__main__":
