@@ -12,8 +12,9 @@ from urllib.parse import urlparse
 RESEARCH_MODES = ("Fast Research", "Deep Research")
 # Live 2026-12-16: Deep Research on a paper title finished in ~4.4 min with 15
 # sources plus its own report (Fast takes seconds for ~10), so papers use Deep.
-# Pass discover_sources a timeout of several minutes with it.
 PAPER_RESEARCH_MODE = "Deep Research"
+# Measured ~261 s for a Deep run; 900 s leaves margin for slow days.
+PAPER_RESEARCH_TIMEOUT_SECONDS = 900
 
 _URL_RE = re.compile(r"https?://[^\s<>\]\[\"')]+", re.IGNORECASE)
 
@@ -342,7 +343,9 @@ def discover_sources(
     """Find web sources for a topic with NotebookLM and import them all.
 
     ``research_mode`` is a label from ``RESEARCH_MODES``. Deep Research takes
-    minutes rather than seconds, so give it a matching ``timeout_seconds``.
+    minutes rather than seconds, so pair ``PAPER_RESEARCH_MODE`` with
+    ``timeout_seconds=PAPER_RESEARCH_TIMEOUT_SECONDS``; the 180 s default is
+    sized for Fast Research.
     """
     topic = topic.strip()
     if not topic:

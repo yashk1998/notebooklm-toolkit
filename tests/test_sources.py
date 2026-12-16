@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from notebooklm.sources import (
     PAPER_RESEARCH_MODE,
+    PAPER_RESEARCH_TIMEOUT_SECONDS,
     RESEARCH_MODES,
     add_source_url,
     add_source_urls,
@@ -250,6 +251,25 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(offered, 10)
         self.assertNotIn("Deep Research", page.clicks)
         self.assertEqual(page.clicks[-2:], ["Submit", "Import"])
+
+    def test_paper_research_timeout_covers_a_deep_run(self):
+        # Deep Research took ~261 s live; the 180 s default would cut it off.
+        self.assertGreaterEqual(PAPER_RESEARCH_TIMEOUT_SECONDS, 600)
+
+    @patch("notebooklm.sources._discover_via_research_box", return_value=15)
+    def test_discover_passes_timeout_to_research_box(self, research_box):
+        page = object()
+
+        discover_sources(
+            page,
+            "A paper title",
+            timeout_seconds=PAPER_RESEARCH_TIMEOUT_SECONDS,
+            research_mode=PAPER_RESEARCH_MODE,
+        )
+
+        research_box.assert_called_once_with(
+            page, "A paper title", PAPER_RESEARCH_TIMEOUT_SECONDS, PAPER_RESEARCH_MODE
+        )
 
     def test_discover_rejects_unknown_research_mode(self):
         with self.assertRaisesRegex(ValueError, "research mode"):
