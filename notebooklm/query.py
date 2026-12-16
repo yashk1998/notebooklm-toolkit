@@ -24,6 +24,39 @@ FOLLOW_UP_REMINDER = (
 )
 
 
+def _single_line(question: str) -> str:
+    return re.sub(r"\s*\n\s*", " ", question).strip()
+
+
+def _mark_existing_responses(page) -> int:
+    """Tag every bot message already on the page. Chat messages are not kept in
+    time order in the DOM, so "the last element" is not reliably the newest one;
+    the answer is whichever message is not tagged."""
+    return page.evaluate(
+        """(selectors) => {
+            let n = 0;
+            for (const sel of selectors) for (const el of document.querySelectorAll(sel)) {
+                el.setAttribute('data-nbtk-seen', '1'); n++;
+            }
+            return n;
+        }""",
+        RESPONSE_SELECTORS,
+    )
+
+
+_THOUGHTS_HEADER = re.compile(r"^\s*Thoughts\s*expand_(?:more|less)\s*", re.I)
+
+
+def _new_response_text(page, before: int) -> Optional[str]:
+    """Text of the bot message that arrived after submitting (untagged)."""
+    for selector in RESPONSE_SELECTORS:
+        fresh = page.query_selector_all(f"{selector}:not([data-nbtk-seen])")
+        if fresh:
+            text = (fresh[-1].inner_text() or "").strip()
+            return _THOUGHTS_HEADER.sub("", text).strip() or None
+    return None
+
+
 def ask_notebooklm(question: str, notebook_url: str, headless: bool = True) -> Optional[str]:
     """
     Ask a question to NotebookLM and return Gemini's answer.
@@ -71,48 +104,45 @@ def ask_notebooklm(question: str, notebook_url: str, headless: bool = True) -> O
             print("  Could not find query input")
             return None
 
-        print("  Typing question...")
-        StealthUtils.human_type(page, QUERY_INPUT_SELECTORS[0], question)
+        # Settle the page first: the notebook's intro summary also renders as a
+        # bot message, and must not be mistaken for the answer.
+        time.sleep(4)
+        before = _mark_existing_responses(page)
+
+        # The chat box keeps only the first line of multi-line input, and typed
+        # newlines press Enter (sending fragments). Send the question as one line.
+        print("  Entering question...")
+        query_element.click()
+        query_element.fill(_single_line(question))
+        StealthUtils.random_delay(300, 800)
 
         print("  Submitting...")
-        page.keyboard.press("Enter")
+        send = page.locator("button[aria-label='Submit']").filter(has_text="arrow_upward")
+        if send.count() and send.first.is_enabled():
+            send.first.click(timeout=5000)
+        else:
+            page.keyboard.press("Enter")
         StealthUtils.random_delay(500, 1500)
 
         print("  Waiting for answer...")
         answer = None
         stable_count = 0
         last_text = None
-        deadline = time.time() + 120
+        deadline = time.time() + 180
 
         while time.time() < deadline:
-            try:
-                thinking = page.query_selector("div.thinking-message")
-                if thinking and thinking.is_visible():
-                    time.sleep(1)
-                    continue
-            except Exception:
-                pass
-
-            for selector in RESPONSE_SELECTORS:
-                try:
-                    elements = page.query_selector_all(selector)
-                    if elements:
-                        text = elements[-1].inner_text().strip()
-                        if text:
-                            if text == last_text:
-                                stable_count += 1
-                                if stable_count >= 3:
-                                    answer = text
-                                    break
-                            else:
-                                stable_count = 0
-                                last_text = text
-                except Exception:
-                    continue
-
-            if answer:
-                break
-            time.sleep(1)
+            time.sleep(1.5)
+            text = _new_response_text(page, before)
+            if not text:
+                continue
+            if text == last_text:
+                stable_count += 1
+                if stable_count >= 4:  # unchanged for ~6s: citations pause the stream
+                    answer = text
+                    break
+            else:
+                stable_count = 0
+                last_text = text
 
         if not answer:
             print("  Timeout waiting for answer")
