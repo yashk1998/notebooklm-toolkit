@@ -698,39 +698,45 @@ def _assemble(ep: EpisodeState) -> None:
     _mark(ep, "assemble")
 
 
-def _insert_before_credit(description: str, line: str) -> str:
-    """Put ``line`` just above the credit line (or at the end when there is none)."""
-    marker = "\n\n" + CREDIT_LINE
-    at = description.rfind(marker)
-    if at < 0:
-        return f"{description.rstrip()}\n\n{line}"
-    return f"{description[:at]}\n\n{line}{description[at:]}"
+def _with_closing_block(description: str, series_line: str | None = None,
+                        blog_line: str | None = None) -> str:
+    """Body, then the closing block: series link, blog link, credit line, AI disclosure.
 
-
-def with_series_link(description: str, playlist_id: str) -> str:
-    """The episode description: body, then one podcast link, the credit line and the AI disclosure.
-
-    The link is Spotify when ``SPOTIFY_SHOW_URL`` is set, else the playlist. The closing block
-    (link, credit, disclosure) always survives YouTube's limit: the body is trimmed on a line
-    boundary to make room, never the block. Re-running it gives the same text.
+    Existing copies of those lines are pulled out of ``description`` and the block is rebuilt
+    (a given ``series_line``/``blog_line`` replaces the existing one). When the result would
+    pass YouTube's limit the body is trimmed on a line boundary; the block is never trimmed.
+    The body's top (where approval puts Yash's take) is always kept. Idempotent.
     """
-    spotify = os.getenv("SPOTIFY_SHOW_URL", "").strip()
-    if spotify.startswith("https://"):
-        line = SPOTIFY_PREFIX + spotify
-    else:
-        line = PLAYLIST_PREFIX + playlist_url(playlist_id)
-    kept = "\n".join(
-        ln for ln in description.splitlines()
-        if ln.strip() not in (CREDIT_LINE, DISCLOSURE) and not ln.startswith((SPOTIFY_PREFIX, PLAYLIST_PREFIX))
-    )
-    body = re.sub(r"\n{3,}", "\n\n", kept).strip()
-    tail = f"{line}\n\n{CREDIT_LINE}\n\n{DISCLOSURE}"
+    series, blog, body_lines = series_line, blog_line, []
+    for ln in description.splitlines():
+        if ln.strip() in (CREDIT_LINE, DISCLOSURE):
+            continue
+        if ln.startswith((SPOTIFY_PREFIX, PLAYLIST_PREFIX)):
+            series = series or ln
+            continue
+        if ln.startswith(BLOG_PREFIX):
+            blog = blog or ln
+            continue
+        body_lines.append(ln)
+    tail = "\n\n".join([x for x in (series, blog) if x] + [CREDIT_LINE, DISCLOSURE])
+    body = re.sub(r"\n{3,}", "\n\n", "\n".join(body_lines)).strip()
     room = yt.MAX_DESCRIPTION - len(tail) - 2
     if len(body) > room:
         cut = body[:room]
         newline = cut.rfind("\n")
         body = (cut[:newline] if newline > 0 else cut).rstrip()
     return f"{body}\n\n{tail}" if body else tail
+
+
+def with_series_link(description: str, playlist_id: str) -> str:
+    """The episode description with one podcast link: Spotify when ``SPOTIFY_SHOW_URL`` is set,
+    else the playlist; see ``_with_closing_block`` for the layout and the length rule."""
+    spotify = os.getenv("SPOTIFY_SHOW_URL", "").strip()
+    if spotify.startswith("https://"):
+        line = SPOTIFY_PREFIX + spotify
+    else:
+        line = PLAYLIST_PREFIX + playlist_url(playlist_id)
+    return _with_closing_block(description, series_line=line)
 
 
 def excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
@@ -1109,12 +1115,12 @@ def link_blogs(now: datetime | None = None) -> list[str]:
             line = BLOG_PREFIX + ep.blog_url
             current = yt.get_description(ep.video_id)
             if line not in current:
-                updated = _insert_before_credit(current, line)
-                if len(updated) > yt.MAX_DESCRIPTION:
-                    print(f"  [{ep.slug}] the blog link would push the YouTube description past "
-                          f"{yt.MAX_DESCRIPTION} characters; add it by hand: {ep.blog_url}")
-                else:
-                    yt.update_description(ep.video_id, updated)
+                # Trims the body (never the take at its top or the closing block) to make room.
+                updated = _with_closing_block(current, blog_line=line)
+                if DISCLOSURE not in updated or len(updated) > yt.MAX_DESCRIPTION:
+                    raise RuntimeError(f"{ep.slug}: the description with the blog link lost the "
+                                       "AI disclosure or is over the limit; nothing was changed")
+                yt.update_description(ep.video_id, updated)
             _mark(ep, LINK_DESCRIPTION)
         if not _done(ep, LINK_FEED):
             if _in_feed(ep, now):

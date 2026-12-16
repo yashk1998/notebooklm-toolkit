@@ -855,6 +855,25 @@ class PublishAndLinkTests(unittest.TestCase):
             self.assertEqual(h.calls["publish_feed"], 1)
             self.assertEqual(h.descriptions["v-a"].count("Read the blog"), 1)
 
+    def test_link_blogs_trims_the_body_to_fit_the_blog_line_near_the_limit(self):
+        with Harness(self) as h:
+            save_episode(published_ep("a", NOW - timedelta(days=1)))
+            take = "My take on it.\n\nSecond paragraph of the take."
+            h.descriptions["v-a"] = pipeline.with_series_link(take + "\n\n" + long_description(), "PL1")
+            self.assertGreater(len(h.descriptions["v-a"]), 4900)
+            url = "https://blog.example.com/a-fairly-long-blog-post-slug-for-the-synthetic-paper/"
+            h.blog_posts = {"paper-to-practice-a": [{"url": url}]}
+            self.assertEqual(pipeline.link_blogs(NOW), ["a"])
+            desc = h.descriptions["v-a"]
+        self.assertEqual(h.calls["update_description"], 1)
+        self.assertLessEqual(len(desc), pipeline.yt.MAX_DESCRIPTION)
+        series = pipeline.PLAYLIST_PREFIX + pipeline.playlist_url("PL1")
+        self.assertTrue(desc.endswith(
+            f"{series}\n\n{pipeline.BLOG_PREFIX}{url}\n\n{CREDIT_LINE}\n\n{DISCLOSURE}"))
+        self.assertTrue(desc.startswith(take + "\n\nBody line 000"))  # the take at the top survives
+        body = desc.split("\n\n" + series)[0]
+        self.assertTrue(body.endswith("shows."), body[-60:])  # cut on a line boundary
+
     def test_link_blogs_skips_the_feed_for_an_episode_not_yet_due(self):
         with Harness(self) as h:
             save_episode(published_ep("a", NOW + timedelta(days=1), status="approved"))
