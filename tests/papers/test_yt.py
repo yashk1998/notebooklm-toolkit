@@ -5,7 +5,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from notebooklm.papers import yt
+from googleapiclient.errors import HttpError
+
+from notebooklm.papers import state, yt
 
 
 class _Req:
@@ -101,7 +103,7 @@ class YtTestBase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         for p in (
             mock.patch.object(yt, "get_youtube_service", return_value=self.svc),
-            mock.patch.object(yt, "PAPERS_DIR", Path(self.tmp.name)),
+            mock.patch.object(state, "PAPERS_DIR", Path(self.tmp.name)),
             mock.patch.object(yt, "_now", return_value=NOW),
         ):
             p.start()
@@ -147,6 +149,32 @@ class PlaylistTests(YtTestBase):
         self.assertEqual(yt.ensure_playlist(), first)
         self.assertEqual(listed, [first])
         self.assertEqual(len(self.svc.methods("playlists", "insert")), 1)
+
+    def _bad_file_falls_through(self, content):
+        (Path(self.tmp.name) / "playlist.json").write_text(content)
+        self.svc.playlists_db = [{"id": "B", "snippet": {"title": "Paper to Practice"}}]
+        self.assertEqual(yt.ensure_playlist(), "B")
+        saved = json.loads((Path(self.tmp.name) / "playlist.json").read_text())
+        self.assertEqual(saved["id"], "B")
+
+    def test_ensure_playlist_ignores_truncated_record(self):
+        self._bad_file_falls_through('{"id": "PL')
+
+    def test_ensure_playlist_ignores_garbage_record(self):
+        self._bad_file_falls_through("not json at all \x00")
+
+    def test_ensure_playlist_ignores_record_without_id(self):
+        self._bad_file_falls_through('{"title": "Paper to Practice"}')
+
+    def test_ensure_playlist_ignores_non_object_record(self):
+        self._bad_file_falls_through("[1, 2]")
+
+    def test_ensure_playlist_writes_atomically(self):
+        with mock.patch.object(state, "_atomic_write_json") as w:
+            yt.ensure_playlist()
+        w.assert_called_once_with(
+            Path(self.tmp.name) / "playlist.json",
+            {"id": "PL1", "title": "Paper to Practice"})
 
     def test_ensure_playlist_recreates_if_recorded_playlist_deleted(self):
         yt.ensure_playlist()
@@ -282,6 +310,14 @@ class UploadAndThumbnailTests(YtTestBase):
         calls = self.svc.methods("thumbnails", "set")
         self.assertEqual(calls[0]["videoId"], "v1")
         self.assertEqual(calls[0]["media_body"].mimetype(), "image/jpeg")
+
+    def test_set_thumbnail_http_error_propagates(self):
+        img = Path(self.tmp.name) / "t.jpg"
+        img.write_bytes(b"\xff\xd8\xff")
+        err = HttpError(mock.Mock(status=403, reason="forbidden"), b"no thumbnail permission")
+        with mock.patch.object(self.svc, "answer", side_effect=err):
+            with self.assertRaises(HttpError):
+                yt.set_thumbnail("v1", img)
 
 
 if __name__ == "__main__":

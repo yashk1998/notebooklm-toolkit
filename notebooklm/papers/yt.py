@@ -17,7 +17,6 @@ from googleapiclient.http import MediaFileUpload
 from notebooklm.papers import state
 from notebooklm.youtube import get_youtube_service, upload_video
 
-PAPERS_DIR = state.PAPERS_DIR  # module-level so tests can patch it
 PLAYLIST_TITLE = "Paper to Practice"
 CATEGORY_ID = "28"
 MAX_TITLE = 100
@@ -76,6 +75,11 @@ def upload_private(video: Path, title: str, description: str, tags: list[str]) -
 
 
 def set_thumbnail(video_id: str, image: Path) -> None:
+    """Set a custom thumbnail.
+
+    Raises ``googleapiclient.errors.HttpError`` on API failure (403 when the
+    channel lacks advanced-feature verification); callers should catch it.
+    """
     image = Path(image)
     mime = mimetypes.guess_type(image.name)[0] or "image/jpeg"
     youtube = get_youtube_service()
@@ -88,19 +92,24 @@ def ensure_playlist(title: str = PLAYLIST_TITLE) -> str:
     """Return the id of the channel's playlist called ``title``, creating it private.
 
     The playlist stays private; it is made public only when the first approved
-    video publishes. The id is recorded in ``PAPERS_DIR/playlist.json``.
+    video publishes. The id is recorded in ``state.PAPERS_DIR/playlist.json``.
     """
     youtube = get_youtube_service()
-    out = PAPERS_DIR
-    recorded = out / "playlist.json"
-    if recorded.exists():
+    recorded = state.PAPERS_DIR / "playlist.json"  # resolved at call time
+    try:
         saved = json.loads(recorded.read_text())
-        # Lookup by id is immediately consistent; playlists.list(mine) can lag a
-        # fresh create by seconds, which would otherwise make a duplicate.
-        if saved.get("title") == title and youtube.playlists().list(
-            part="snippet", id=saved["id"]
-        ).execute().get("items"):
-            return saved["id"]
+        saved_id, saved_title = saved["id"], saved.get("title")
+    except FileNotFoundError:
+        saved_id = saved_title = None
+    except (ValueError, KeyError, TypeError, AttributeError, OSError) as e:
+        print(f"  WARNING: ignoring unreadable {recorded} ({e}); searching the channel.")
+        saved_id = saved_title = None
+    # Lookup by id is immediately consistent; playlists.list(mine) can lag a
+    # fresh create by seconds, which would otherwise make a duplicate.
+    if saved_id and saved_title == title and youtube.playlists().list(
+        part="snippet", id=saved_id
+    ).execute().get("items"):
+        return saved_id
     found = None
     token = None
     while found is None:
@@ -124,8 +133,7 @@ def ensure_playlist(title: str = PLAYLIST_TITLE) -> str:
             },
         ).execute()
         found = created["id"]
-    out.mkdir(parents=True, exist_ok=True)
-    recorded.write_text(json.dumps({"id": found, "title": title}, indent=2))
+    state._atomic_write_json(recorded, {"id": found, "title": title})
     return found
 
 
