@@ -653,6 +653,23 @@ class SkipTests(ApprovalBase):
         self.assertFalse(out.startswith(approval.REFUSED), out)
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "skipped")
 
+    def test_a_later_nothing_promoted_keeps_an_earlier_runs_promote_intent(self):
+        # Run 1: the copy may have started (unknown state). Run 2 fails before copying
+        # (say, az login expired): it proves only that run 2 touched nothing.
+        self.fail["promote"] = RuntimeError("killed during the copy wait")
+        self.save()
+        with self.assertRaises(RuntimeError):
+            approval.approve(CODE, None, BEFORE)
+        self.fail["promote"] = approval.storage.NothingPromoted("az login expired")
+        with self.assertRaises(approval.ApprovalIncomplete) as caught:
+            approval.approve(CODE, None, BEFORE)
+        self.assertIn(approval.MARK_PROMOTING, load_episode("2026-12-22-some-paper").completed)
+        self.assertNotIn("Nothing was made public", str(caught.exception))
+        self.assertIn("may already be public", str(caught.exception))
+        out = approval.skip(CODE)
+        self.assertTrue(out.startswith(approval.REFUSED), out)
+        self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
+
     def test_skip_is_refused_when_the_first_copy_failed_in_an_unknown_state(self):
         self.fail["promote"] = RuntimeError("connection reset during copy")
         self.save()

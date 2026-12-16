@@ -325,6 +325,7 @@ def _apply(ep, take, now, slot, names, description, current_description, ghost_c
     # intent is saved first and each file is saved the moment it is public, so a copy that
     # fails part way still leaves a true record for ``skip`` and the next run.
     if not all(n in ep.public_blobs for n in names):
+        had_intent = MARK_PROMOTING in ep.completed  # an earlier run may have left a copy running
         _mark(ep, MARK_PROMOTING)
 
         def record(name: str, url: str) -> None:
@@ -334,7 +335,9 @@ def _apply(ep, take, now, slot, names, description, current_description, ghost_c
         try:
             ep.public_blobs.update(storage.promote(ep.slug, names, on_copied=record))
         except storage.NothingPromoted:
-            if not ep.public_blobs:  # storage is sure nothing is public: skip stays possible
+            # Storage is sure *this* run made nothing public. Only when no earlier run had
+            # started a copy is nothing public at all, so only then does skip stay possible.
+            if not ep.public_blobs and not had_intent:
                 _unmark(ep, MARK_PROMOTING)
             raise
         _mark(ep, MARK_PROMOTED)
