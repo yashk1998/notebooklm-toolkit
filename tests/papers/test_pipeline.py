@@ -811,6 +811,9 @@ class PublishAndLinkTests(unittest.TestCase):
             save_episode(published_ep("c", NOW - timedelta(days=3), status="staged"))
             self.assertEqual(pipeline.publish_due(NOW), ["a"])
             self.assertEqual(h.calls["publish_feed"], 1)
+            feed_eps, feed_now = h.args["publish_feed"][0]["args"]
+            self.assertEqual({ep.slug for ep in feed_eps}, {"a", "b", "c"})  # build_feed filters
+            self.assertEqual(feed_now, NOW)
             self.assertEqual(load_episode("a").status, "published")
             self.assertEqual(load_episode("b").status, "approved")
             self.assertEqual(load_episode("c").status, "staged")
@@ -843,6 +846,7 @@ class PublishAndLinkTests(unittest.TestCase):
             self.assertEqual(desc.count("Read the blog: https://blog.example.com/a/"), 1)
             self.assertLess(desc.index("Read the blog"), desc.index(CREDIT_LINE))
             self.assertEqual(h.calls["publish_feed"], 1)
+            self.assertEqual(h.args["publish_feed"][0]["args"][1], NOW)
             self.assertIsNone(load_episode("b").blog_url)
             self.assertEqual(h.calls["upload_image"] + h.calls["create_draft"], 0)
 

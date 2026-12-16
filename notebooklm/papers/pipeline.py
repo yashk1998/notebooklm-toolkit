@@ -1038,6 +1038,16 @@ def has_work(now: datetime) -> bool:
     return not _week_planned(week.id)
 
 
+def _publish_feed(now: datetime) -> str:
+    """The one place the pipeline uploads ``feed.xml``.
+
+    ``feed.build_feed`` lists only approved/published episodes whose slot is at or before
+    ``now``, and ``feed.publish_feed`` refuses an empty or invalid feed, so this never makes
+    an unapproved or not-yet-due episode public.
+    """
+    return feed.publish_feed(state.all_episodes(), now)
+
+
 def publish_due(now: datetime) -> list[str]:
     """Publish the feed with every approved episode whose slot has come; mark those published.
 
@@ -1049,7 +1059,7 @@ def publish_due(now: datetime) -> list[str]:
     due = [ep for ep in episodes if ep.status == "approved" and _slot(ep) <= now]
     if not due:
         return []
-    feed.publish_feed(episodes, now)
+    _publish_feed(now)
     for ep in due:
         ep.status = "published"
         _save(ep)
@@ -1112,7 +1122,7 @@ def link_blogs(now: datetime | None = None) -> list[str]:
             else:
                 _mark(ep, LINK_FEED)  # publish_due will list it with the link
     if feed_wanted:
-        feed.publish_feed(state.all_episodes(), now)
+        _publish_feed(now)
         for ep in feed_wanted:
             _mark(ep, LINK_FEED)
     return changed
