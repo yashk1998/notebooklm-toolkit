@@ -95,11 +95,28 @@ class GenerationTests(unittest.TestCase):
         self.assertFalse(_only_deferred(ButtonDialog(["Generate"])))
         self.assertFalse(_only_deferred(ButtonDialog(["Generate later", "Generate"])))
 
+    def test_only_deferred_sees_generate_later_behind_an_icon_ligature(self):
+        self.assertTrue(_only_deferred(ButtonDialog(["schedule\nGenerate later"])))
+
     def test_confirm_never_clicks_generate_later(self):
-        dialog = ButtonDialog(["Generate later"], submit="Generate later")
-        with self.assertRaisesRegex(RuntimeError, "Could not confirm"):
-            _confirm_dialog(dialog, "Video Overview", None)
-        self.assertEqual(dialog.clicked, [])
+        # Material buttons can carry an icon ligature before the label, and the
+        # accessible name can differ from the visible text.
+        for text, label in (
+            ("Generate later", None),
+            ("schedule\nGenerate later", None),
+            ("schedule", "Generate later"),
+            ("Later", None),
+        ):
+            with self.subTest(text=text, label=label):
+                dialog = ButtonDialog([], submit=text, submit_label=label)
+                with self.assertRaisesRegex(RuntimeError, "Could not confirm"):
+                    _confirm_dialog(dialog, "Video Overview", None)
+                self.assertEqual(dialog.clicked, [])
+
+    def test_confirm_still_clicks_an_immediate_submit_button(self):
+        dialog = ButtonDialog([], submit="arrow_forward\nGenerate")
+        _confirm_dialog(dialog, "Video Overview", None)
+        self.assertEqual(dialog.clicked, ["arrow_forward\nGenerate"])
 
     @patch("notebooklm.generation._trigger_overview")
     def test_trigger_audio_overview_targets_audio_section(self, trigger):
@@ -319,10 +336,14 @@ class GenerationTests(unittest.TestCase):
 
 
 class FakeElement:
-    def __init__(self, text, on_click=None):
+    def __init__(self, text, on_click=None, label=None):
         self.text = text
+        self.label = label
         self.clicked = False
         self.on_click = on_click
+
+    def get_attribute(self, name):
+        return self.label if name == "aria-label" else None
 
     def is_visible(self):
         return True
@@ -350,10 +371,10 @@ class FakeLocator:
 class ButtonDialog:
     """A customize dialog reduced to its buttons (and an optional submit button)."""
 
-    def __init__(self, names, submit=None):
+    def __init__(self, names, submit=None, submit_label=None):
         self.clicked = []
         self.buttons = [FakeElement(n, self.clicked.append) for n in names]
-        self.submit = [FakeElement(submit, self.clicked.append)] if submit else []
+        self.submit = [FakeElement(submit, self.clicked.append, label=submit_label)] if submit else []
 
     def get_by_role(self, role, name=None):
         return FakeLocator([b for b in self.buttons if name.search(b.text)])

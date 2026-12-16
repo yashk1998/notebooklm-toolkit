@@ -298,7 +298,17 @@ def _choose_length(dialog, section: str, overview_length: Optional[str]) -> None
 CONFIRM_NAME = re.compile(r"^(generate( now)?|create|start)( overview)?$", re.I)
 # Live 2026-12-16: on this account Cinematic video reads "This content will generate
 # in a few hours. Or, upgrade to get it sooner." and offers only "Generate later".
-DEFERRED_NAME = re.compile(r"^\s*generate later\s*$", re.I)
+# Not anchored: a Material icon ligature can lead the text ("schedule\nGenerate later").
+DEFERRED_NAME = re.compile(r"generate\s+later", re.I)
+DEFERRED_WORD = re.compile(r"\blater\b", re.I)
+
+
+def _is_deferred_button(button) -> bool:
+    """True when a button's accessible name or text says it generates later."""
+    label = " ".join(
+        part for part in (button.get_attribute("aria-label"), button.inner_text()) if part
+    )
+    return bool(DEFERRED_WORD.search(label))
 
 
 def _only_deferred(dialog) -> bool:
@@ -343,7 +353,7 @@ def _confirm_dialog(dialog, section: str, focus_prompt: Optional[str]) -> None:
     confirm = _first_visible(dialog.get_by_role("button", name=CONFIRM_NAME))
     if confirm is None:
         confirm = _first_visible(dialog.locator("button[type='submit']"))
-        if confirm is not None and DEFERRED_NAME.match(confirm.inner_text() or ""):
+        if confirm is not None and _is_deferred_button(confirm):
             confirm = None  # never queue a deferred generation by accident
     if confirm is None:
         raise RuntimeError(f"Could not confirm {section} generation dialog.")
