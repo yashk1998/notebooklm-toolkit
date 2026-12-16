@@ -360,6 +360,36 @@ class RunWeekTests(unittest.TestCase):
         self.assertEqual(datetime.fromisoformat(ep2.slot_iso), datetime(2026, 12, 18, 10, 0, tzinfo=IST))
         self.assertEqual(ep1.week_id, WEEK.id)
 
+    def test_planning_late_in_the_week_never_takes_next_weeks_slots(self):
+        # Planned Wed 16 Dec 18:16 (the live run): Tue 15 passed, Fri 18 is 40 h away.
+        planned = datetime(2026, 12, 16, 18, 16, tzinfo=IST)
+        with Harness(self):
+            episodes = pipeline._plan_week(WEEK, planned, save=False)
+        slots = [datetime.fromisoformat(ep.slot_iso) for ep in episodes]
+        tue, fri = datetime(2026, 12, 15, 10, 0, tzinfo=IST), datetime(2026, 12, 18, 10, 0, tzinfo=IST)
+        self.assertEqual(slots, [tue, fri])  # paper 1 late on its passed Tuesday, paper 2 Friday
+        self.assertEqual([ep.slug for ep in episodes], [SLUG1, SLUG2])
+
+    def test_planning_uses_the_dair_week_end_date(self):
+        week = Week(id="2026-12-14", title="t", papers=WEEK.papers, end="2026-12-20")
+        with Harness(self):
+            episodes = pipeline._plan_week(week, NOW, save=False)
+        self.assertEqual([datetime.fromisoformat(ep.slot_iso) for ep in episodes],
+                         [datetime(2026, 12, 22, 10, 0, tzinfo=IST), datetime(2026, 12, 25, 10, 0, tzinfo=IST)])
+
+    def test_an_episode_already_holding_a_slot_of_the_pair_is_not_moved(self):
+        # The live Coding Agents episode holds Tue 22, which belongs to the week ending 20 Dec.
+        week = Week(id="2026-12-14", title="t", papers=WEEK.papers, end="2026-12-20")
+        tue22 = datetime(2026, 12, 22, 10, 0, tzinfo=IST)
+        with Harness(self):
+            save_episode(published_ep("2026-12-22-coding-agents", tue22, status="staged"))
+            episodes = pipeline._plan_week(week, NOW, save=False)
+            self.assertEqual(load_episode("2026-12-22-coding-agents").slot_iso, tue22.isoformat())
+        slots = [datetime.fromisoformat(ep.slot_iso) for ep in episodes]
+        self.assertEqual(slots[1], datetime(2026, 12, 25, 10, 0, tzinfo=IST))
+        self.assertEqual(slots[0], tue22)  # its own slot is held, Friday is paper 2's: late, shared
+        self.assertFalse(any(s > datetime(2026, 12, 27, tzinfo=IST) for s in slots))
+
     def test_research_uses_deep_research_mode_and_timeout(self):
         with Harness(self) as h:
             pipeline.run_week(NOW)

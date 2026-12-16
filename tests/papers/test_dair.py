@@ -54,6 +54,22 @@ class YearFileTests(unittest.TestCase):
         self.assertEqual(self.week.id, "2026-12-07")
         self.assertIn("December 7 - December 13", self.week.title)
 
+    def test_week_end_date_from_title(self):
+        self.assertEqual(self.week.end, "2026-12-13")
+        self.assertEqual(dair.week_end(self.week).isoformat(), "2026-12-13")
+
+    def test_week_end_of_a_rollover_week_is_in_the_heading_year(self):
+        week = dair.parse_year_file(
+            _read("dair_2026.md"),
+            "top-ai-papers-of-the-week-december-29---january-4---2026",
+        )
+        self.assertEqual(week.end, "2026-01-04")
+
+    def test_week_end_defaults_to_six_days_after_the_start(self):
+        week = dair.Week(id="2026-12-07", title="t")
+        self.assertIsNone(week.end)
+        self.assertEqual(dair.week_end(week).isoformat(), "2026-12-13")
+
     def test_week_id_rollover_week_starts_in_year_before_heading_year(self):
         week = dair.parse_year_file(
             _read("dair_2026.md"),

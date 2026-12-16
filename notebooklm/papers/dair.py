@@ -11,7 +11,7 @@ published output.
 import re
 import sys
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 
 import requests
 
@@ -35,7 +35,7 @@ _ROW = re.compile(r"^\|\s*(?P<rank>\d+)\)\s*(?P<body>.*)$")
 _TITLE = re.compile(r"\*\*(?P<title>.+?)\*\*")
 _LINK = re.compile(r"\[(?P<label>[^\]]+)\]\((?P<url>[^)\s]+)\)")
 _BR = re.compile(r"\s*<br\s*/?>\s*", re.IGNORECASE)
-_WEEK = re.compile(r"\((?P<month>[A-Za-z]+)\s+(?P<day>\d{1,2})\s*-\s*(?P<end_month>[A-Za-z]+)\s+\d{1,2}\)")
+_WEEK = re.compile(r"\((?P<month>[A-Za-z]+)\s+(?P<day>\d{1,2})\s*-\s*(?P<end_month>[A-Za-z]+)\s+(?P<end_day>\d{1,2})\)")
 _YEAR = re.compile(r"(\d{4})\s*$")
 
 
@@ -49,9 +49,17 @@ class PaperEntry:
 
 @dataclass
 class Week:
-    id: str
+    id: str  # ISO start date
     title: str
     papers: list[PaperEntry] = field(default_factory=list)
+    end: str | None = None  # ISO end date, read from the heading (see ``week_end``)
+
+
+def week_end(week: Week) -> date:
+    """The week's last day: ``week.end`` when the heading gave it, else six days after the start."""
+    if week.end:
+        return date.fromisoformat(week.end)
+    return date.fromisoformat(week.id) + timedelta(days=6)
 
 
 def parse_readme(md: str) -> list[tuple[str, str]]:
@@ -108,6 +116,11 @@ def _week_id(heading: str, anchor: str) -> str:
     dair-ai files a week that spans New Year under the end year, so for a
     rollover week (start month after end month) the start is the year before.
     """
+    return _week_dates(heading, anchor)[0].isoformat()
+
+
+def _week_dates(heading: str, anchor: str) -> tuple[date, date]:
+    """``(start, end)`` of the week named in ``heading`` (the end is in the heading year)."""
     week = _WEEK.search(heading)
     year = _YEAR.search(heading) or _YEAR.search(anchor)
     if not week or not year or week["month"].lower() not in _MONTHS:
@@ -117,7 +130,8 @@ def _week_id(heading: str, anchor: str) -> str:
     if end_month is None:
         raise ValueError(f"cannot read the week end month from {heading!r}")
     start_year = int(year[1]) - 1 if start_month > end_month else int(year[1])
-    return date(start_year, start_month, int(week["day"])).isoformat()
+    return (date(start_year, start_month, int(week["day"])),
+            date(int(year[1]), end_month, int(week["end_day"])))
 
 
 def parse_year_file(md: str, anchor: str) -> Week:
@@ -154,7 +168,8 @@ def parse_year_file(md: str, anchor: str) -> Week:
             f"parsed {len(papers)}",
             file=sys.stderr,
         )
-    return Week(id=_week_id(heading, fragment), title=heading, papers=papers)
+    start, end = _week_dates(heading, fragment)
+    return Week(id=start.isoformat(), title=heading, papers=papers, end=end.isoformat())
 
 
 def paper_url(entry: PaperEntry) -> str | None:

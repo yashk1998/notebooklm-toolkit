@@ -407,19 +407,21 @@ def _plan_week(week: dair.Week, now: datetime, save: bool = True) -> list[Episod
     selection = _selection(week)
     everything = state.all_episodes()
     existing = {_norm(ep.paper_title): ep for ep in everything if ep.week_id == week.id}
-    taken = {_slot(ep) for ep in everything}
+    taken = {_slot(ep) for ep in everything if ep.status in _HOLDS_SLOT}
     pending = [c for c in selection.chosen if _norm(c.title) not in existing]
-    slots = iter(schedule.plan_week_slots(now, taken) if pending else [])
+    # Slot i belongs to paper i: the week's Tuesday, then its Friday (see ``schedule``).
+    slots = (schedule.plan_week_slots(dair.week_end(week), now, taken, len(selection.chosen))
+             if pending else [])
     reasons = {_norm(r.title): r.reason for r in selection.rankings}
     entries = {_norm(p.title): p for p in week.papers}
 
     episodes = []
-    for chosen in selection.chosen:
+    for index, chosen in enumerate(selection.chosen):
         key = _norm(chosen.title)
         if key in existing:
             episodes.append(existing[key])
             continue
-        slot = next(slots)
+        slot = slots[index]
         ep = EpisodeState(
             slug=f"{slot.date().isoformat()}-{paper_slug(chosen.title)}",
             week_id=week.id,
