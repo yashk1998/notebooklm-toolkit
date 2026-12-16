@@ -229,6 +229,57 @@ class GenerationTests(unittest.TestCase):
     @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
     @patch("notebooklm.generation.sync_playwright")
     @patch("notebooklm.generation.overview_status")
+    def test_wait_for_overviews_keeps_polling_when_a_status_read_throws(
+        self, status, playwright, launch, _studio, _sleep
+    ):
+        # Live 2026-12-16: a reload timed out and the next status read threw
+        # "Cannot read properties of null (reading 'innerText')".
+        playwright.return_value = FakePlaywrightManager()
+        context = FakeContext()
+        launch.return_value = context
+        status.side_effect = [
+            RuntimeError("Page.evaluate: TypeError: Cannot read properties of null"),
+            _status(infographic={"ready": 1, "generating": False, "failed": False}),
+        ]
+        result = wait_for_overviews(
+            "https://notebooklm.google.com/notebook/id",
+            min_video=0,
+            min_audio=0,
+            min_infographic=1,
+            poll_seconds=1,
+        )
+        self.assertTrue(result)
+        self.assertEqual(status.call_count, 2)
+        self.assertEqual(context.page.reloads, 1)
+        self.assertTrue(context.closed)
+
+    @patch("notebooklm.generation.time.time")
+    @patch("notebooklm.generation.time.sleep")
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.generation.sync_playwright")
+    @patch("notebooklm.generation.overview_status")
+    def test_wait_for_overviews_times_out_when_reads_keep_failing(
+        self, status, playwright, launch, _studio, _sleep, clock
+    ):
+        playwright.return_value = FakePlaywrightManager()
+        launch.return_value = FakeContext()
+        clock.side_effect = [0, 1, 99]
+        status.side_effect = RuntimeError("no body")
+        self.assertFalse(
+            wait_for_overviews(
+                "https://notebooklm.google.com/notebook/id",
+                min_video=1,
+                min_audio=1,
+                timeout_seconds=10,
+            )
+        )
+
+    @patch("notebooklm.generation.time.sleep")
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.generation.sync_playwright")
+    @patch("notebooklm.generation.overview_status")
     def test_wait_for_overviews_stops_on_failed_infographic(
         self, status, playwright, launch, _studio, _sleep
     ):

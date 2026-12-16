@@ -504,8 +504,24 @@ def wait_for_overviews(
             _wait_for_studio(page)
 
             while True:
-                _expand_studio_sections(page)
-                status = overview_status(page)
+                try:
+                    _expand_studio_sections(page)
+                    status = overview_status(page)
+                except Exception as read_error:
+                    # Live 2026-12-16: after a reload timed out the page had no body
+                    # yet and the status script threw; a poll that cannot read the
+                    # page is "not ready", never a reason to give up.
+                    if time.time() >= deadline:
+                        print(f"  Timed out waiting for overviews (last read failed: {read_error}).")
+                        return False
+                    print(f"  Could not read Studio; next poll will retry: {read_error}")
+                    time.sleep(poll_seconds)
+                    try:
+                        page.reload(wait_until="domcontentloaded", timeout=30000)
+                        _wait_for_studio(page)
+                    except Exception as reload_error:
+                        print(f"  Reload failed; next poll will retry: {reload_error}")
+                    continue
                 video = status.get("video", {})
                 audio = status.get("audio", {})
                 infographic = status.get("infographic", {})
