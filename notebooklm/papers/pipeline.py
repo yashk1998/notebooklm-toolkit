@@ -79,6 +79,8 @@ BLOG_PREFIX = "Read the blog: "
 MARK_THUMBNAIL = "stage:thumbnail"
 LINK_DESCRIPTION = "link:description"
 LINK_FEED = "link:feed"
+# Statuses whose episode keeps its slot (a skipped or stopped episode leaves it free).
+_HOLDS_SLOT = ("planned", "staged", "approved", "published")
 
 
 class PipelineError(RuntimeError):
@@ -640,14 +642,28 @@ def _ghost_images(client, ep: EpisodeState, d: Path) -> None:
 
 
 def _move_slot_if_passed(ep: EpisodeState) -> None:
-    """A slot that passed before staging finished moves to the next free one; the slug stays."""
+    """Handle a slot that passed before staging finished; the slug never changes.
+
+    A week never takes the following week's slots: the episode moves to its own week's
+    other slot when that one is still ahead and no live episode holds it, and otherwise
+    keeps its passed slot. A late episode is published immediately on approval.
+    """
     current = _now()
     if _slot(ep) > current:
         return
-    taken = {_slot(other) for other in state.all_episodes() if other.slug != ep.slug}
-    new = schedule.next_free_slot(current, taken)
-    print(f"  [{ep.slug}] slot {ep.slot_iso} passed before staging finished; moved to {new.isoformat()}")
-    ep.slot_iso = new.isoformat()
+    everything = state.all_episodes()
+    held = {_slot(o) for o in everything if o.slug != ep.slug and o.status in _HOLDS_SLOT}
+    for other in everything:
+        if other.week_id != ep.week_id or other.slug == ep.slug:
+            continue
+        slot = _slot(other)
+        if slot > current and slot not in held:
+            print(f"  [{ep.slug}] slot {ep.slot_iso} passed before staging finished; "
+                  f"moved to the week's free slot {slot.isoformat()}")
+            ep.slot_iso = slot.isoformat()
+            return
+    print(f"  [{ep.slug}] slot {ep.slot_iso} passed before staging finished; the episode is late "
+          "and approval publishes it immediately")
 
 
 def _stage(ep: EpisodeState) -> None:
@@ -710,8 +726,11 @@ def _stage(ep: EpisodeState) -> None:
 
 
 def request_text(ep: EpisodeState) -> str:
-    """The approval request, plus a note when YouTube refused the custom thumbnail."""
+    """The approval request, plus notes for a late slot and a refused custom thumbnail."""
     text = approval.request_text(ep)
+    if _slot(ep) <= _now():
+        text += ("\n\nLate: this episode's slot has already passed, so approving publishes it "
+                 "immediately (video public now, feed item on the next publish-due run).")
     if "thumbnail" in ep.failures:
         text += (
             "\n\nNote: YouTube refused the custom thumbnail (custom thumbnails need the channel's "

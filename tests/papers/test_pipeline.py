@@ -474,15 +474,46 @@ class RunWeekTests(unittest.TestCase):
             self.assertIn("https://open.spotify.com/show/abc", desc)
             self.assertNotIn("playlist?list=", desc)
 
-    def test_late_staging_moves_the_slot_but_not_the_slug(self):
-        with Harness(self):
-            with mock.patch.object(pipeline, "_now", lambda: datetime(2026, 12, 16, 9, 0, tzinfo=IST)):
+    def test_late_staging_keeps_a_passed_slot_when_the_weeks_other_slot_is_taken(self):
+        late = datetime(2026, 12, 16, 9, 0, tzinfo=IST)  # Tuesday's slot has passed
+        with Harness(self) as h:
+            with mock.patch.object(pipeline, "_now", lambda: late):
                 pipeline.run_week(NOW)
-            ep1 = load_episode(SLUG1)
-        slot = datetime.fromisoformat(ep1.slot_iso)
-        self.assertGreater(slot, datetime(2026, 12, 16, 9, 0, tzinfo=IST))
-        self.assertNotEqual(slot, datetime(2026, 12, 18, 10, 0, tzinfo=IST))  # ep2 keeps Friday
+            ep1, ep2 = load_episode(SLUG1), load_episode(SLUG2)
+            request = (h.root / "uploads" / SLUG1 / "approval-request.txt").read_text()
+            request2 = (h.root / "uploads" / SLUG2 / "approval-request.txt").read_text()
+        # never rolls into next week's Tuesday/Friday: it stays late and approval publishes at once
+        self.assertEqual(datetime.fromisoformat(ep1.slot_iso), datetime(2026, 12, 15, 10, 0, tzinfo=IST))
+        self.assertEqual(datetime.fromisoformat(ep2.slot_iso), datetime(2026, 12, 18, 10, 0, tzinfo=IST))
         self.assertEqual(ep1.slug, SLUG1)
+        self.assertIn("immediately", request)
+        self.assertNotIn("immediately", request2)
+
+    def test_late_staging_takes_the_weeks_other_slot_when_it_is_free(self):
+        late = datetime(2026, 12, 16, 9, 0, tzinfo=IST)
+        with Harness(self) as h:
+            # paper 2 stops (generation fails twice), so Friday's slot is free
+            h.wait_results = [True, False, False]
+            h.overview = {"video": {"failed": True}, "audio": {}, "infographic": {}}
+            with mock.patch.object(pipeline, "_now", lambda: late):
+                with self.assertRaises(pipeline.PipelineError):
+                    pipeline.run_week(NOW)
+            ep1, ep2 = load_episode(SLUG1), load_episode(SLUG2)
+        self.assertEqual(ep2.status, "failed")
+        self.assertEqual(ep1.status, "staged")
+        self.assertEqual(datetime.fromisoformat(ep1.slot_iso), datetime(2026, 12, 18, 10, 0, tzinfo=IST))
+        self.assertEqual(ep1.slug, SLUG1)
+
+    def test_late_staging_never_takes_a_passed_free_slot(self):
+        later = datetime(2026, 12, 19, 9, 0, tzinfo=IST)  # both of the week's slots have passed
+        with Harness(self) as h:
+            h.wait_results = [True, False, False]
+            h.overview = {"video": {"failed": True}, "audio": {}, "infographic": {}}
+            with mock.patch.object(pipeline, "_now", lambda: later):
+                with self.assertRaises(pipeline.PipelineError):
+                    pipeline.run_week(NOW)
+            ep1 = load_episode(SLUG1)
+        self.assertEqual(datetime.fromisoformat(ep1.slot_iso), datetime(2026, 12, 15, 10, 0, tzinfo=IST))
 
     def test_generation_failure_is_retried_once(self):
         with Harness(self) as h:
