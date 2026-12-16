@@ -71,11 +71,18 @@ class ApprovalBase(unittest.TestCase):
                 raise self.fail["schedule_publish"]
             return self.schedule_result
 
-        def promote(slug, names):
+        self.promote_fail_at = 0  # index of the first copy that fails when "promote" is in self.fail
+
+        def promote(slug, names, on_copied=None):
             self.log.append(("promote", (slug, list(names)), {}))
-            if "promote" in self.fail:
-                raise self.fail["promote"]
-            return {n: f"https://pub.example/podcast/episodes/{slug}/{n}" for n in names}
+            urls = {}
+            for index, n in enumerate(names):
+                if "promote" in self.fail and index >= self.promote_fail_at:
+                    raise self.fail["promote"]
+                urls[n] = f"https://pub.example/podcast/episodes/{slug}/{n}"
+                if on_copied is not None:
+                    on_copied(n, urls[n])
+            return urls
 
         self.link_hours = []
         patches = [
@@ -478,8 +485,8 @@ class PartialFailureTests(ApprovalBase):
         self.save()
         approval.approve(CODE, "t", BEFORE)
         self.assertEqual(load_episode("2026-12-22-some-paper").completed,
-                         [approval.MARK_PROMOTED, approval.MARK_DESCRIPTION,
-                          approval.MARK_SCHEDULED, approval.MARK_PLAYLIST])
+                         [approval.MARK_PROMOTING, approval.MARK_PROMOTED, approval.MARK_DESCRIPTION,
+                          approval.MARK_SCHEDULING, approval.MARK_SCHEDULED, approval.MARK_PLAYLIST])
 
     def test_rerun_without_take_reuses_the_saved_take(self):
         self.fail["ensure_playlist"] = RuntimeError("boom")
@@ -573,13 +580,23 @@ class SkipTests(ApprovalBase):
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "approved")
 
     def test_skip_is_still_allowed_when_approve_failed_before_anything_public(self):
-        self.fail["promote"] = RuntimeError("copy failed")
+        self.fail["promote"] = approval.storage.NothingPromoted("staged file not found")
+        self.save()
+        with self.assertRaises(RuntimeError):
+            approval.approve(CODE, "t", BEFORE)
+        self.assertNotIn(approval.MARK_PROMOTING, load_episode("2026-12-22-some-paper").completed)
+        out = approval.skip(CODE)
+        self.assertFalse(out.startswith(approval.REFUSED), out)
+        self.assertEqual(load_episode("2026-12-22-some-paper").status, "skipped")
+
+    def test_skip_is_refused_when_the_first_copy_failed_in_an_unknown_state(self):
+        self.fail["promote"] = RuntimeError("connection reset during copy")
         self.save()
         with self.assertRaises(RuntimeError):
             approval.approve(CODE, "t", BEFORE)
         out = approval.skip(CODE)
-        self.assertFalse(out.startswith(approval.REFUSED), out)
-        self.assertEqual(load_episode("2026-12-22-some-paper").status, "skipped")
+        self.assertTrue(out.startswith(approval.REFUSED), out)
+        self.assertIn("may already be public", out)
 
     def test_skip_after_approve_refused(self):
         self.save()
@@ -591,3 +608,68 @@ class SkipTests(ApprovalBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PartialPromoteTests(ApprovalBase):
+    """A promote that fails part way must leave a record of what is already public."""
+
+    def test_second_copy_failing_records_the_first_and_skip_refuses_naming_it(self):
+        self.fail["promote"] = RuntimeError("copy 2 failed")
+        self.promote_fail_at = 1
+        self.save()
+        with self.assertRaises(RuntimeError):
+            approval.approve(CODE, "t", BEFORE)
+        ep = load_episode("2026-12-22-some-paper")
+        self.assertEqual(ep.status, "staged")
+        self.assertEqual(list(ep.public_blobs), ["audio.mp3"])
+        self.assertIn(approval.MARK_PROMOTING, ep.completed)
+        self.assertNotIn(approval.MARK_PROMOTED, ep.completed)
+        out = approval.skip(CODE)
+        self.assertTrue(out.startswith(approval.REFUSED), out)
+        self.assertIn("audio.mp3", out)
+        self.assertIn("public podcast container", out)
+        self.assertIn(f"approve {CODE}", out)
+        self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
+
+    def test_rerun_after_a_partial_promote_finishes_it(self):
+        self.fail["promote"] = RuntimeError("copy 2 failed")
+        self.promote_fail_at = 1
+        self.save()
+        with self.assertRaises(RuntimeError):
+            approval.approve(CODE, "t", BEFORE)
+        del self.fail["promote"]
+        out = approval.approve(CODE, "t", BEFORE)
+        self.assertFalse(out.startswith(approval.REFUSED), out)
+        ep = load_episode("2026-12-22-some-paper")
+        self.assertEqual(len(ep.public_blobs), 4)
+        self.assertEqual(ep.status, "approved")
+
+    def test_promote_intent_alone_blocks_skip(self):
+        # A crash inside the first copy: nothing recorded yet, but a file may be public.
+        self.save(completed=[approval.MARK_PROMOTING])
+        out = approval.skip(CODE)
+        self.assertTrue(out.startswith(approval.REFUSED), out)
+        self.assertIn("may already be public", out)
+        self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
+
+    def test_schedule_intent_alone_blocks_skip(self):
+        # A crash right after schedule_publish returned, before its marker was saved.
+        self.save(completed=[approval.MARK_PROMOTING, approval.MARK_PROMOTED, approval.MARK_SCHEDULING],
+                  public_blobs={"audio.mp3": "https://pub.example/a"})
+        out = approval.skip(CODE)
+        self.assertTrue(out.startswith(approval.REFUSED), out)
+        self.assertIn("may already be scheduled or public", out)
+
+    def test_intent_is_saved_before_schedule_publish_runs(self):
+        seen = []
+        original = approval.yt.schedule_publish
+
+        def spy(vid, at):
+            seen.append(list(load_episode("2026-12-22-some-paper").completed))
+            return original(vid, at)
+
+        self.save()
+        with mock.patch.object(approval.yt, "schedule_publish", spy):
+            approval.approve(CODE, None, BEFORE)
+        self.assertIn(approval.MARK_SCHEDULING, seen[0])
+        self.assertNotIn(approval.MARK_SCHEDULED, seen[0])

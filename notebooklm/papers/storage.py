@@ -43,6 +43,10 @@ class StorageError(RuntimeError):
     """A storage operation could not be completed."""
 
 
+class NothingPromoted(StorageError):
+    """``promote`` failed before it wrote anything to, or found anything in, the public container."""
+
+
 def _account() -> str:
     return os.getenv("PODCAST_STORAGE_ACCOUNT") or DEFAULT_ACCOUNT
 
@@ -200,12 +204,17 @@ def promote(
     public_base: str | None = None,
     sleep: Callable[[float], None] = time.sleep,
     timeout: float = COPY_TIMEOUT_SECONDS,
+    on_copied: Callable[[str, str], None] | None = None,
 ) -> dict[str, str]:
     """Copy ``podcast-staging/<slug>/<name>`` to ``podcast/episodes/<slug>/<name>`` server-side.
 
     Returns ``{name: public_url}``. Idempotent: a destination with the same size and MD5 is not
     copied again. Content type and cache control are preserved. This makes files public: run it
-    only after approval.
+    only after approval. ``on_copied(name, url)`` is called as soon as each file is public, so a
+    caller can record it even when a later copy fails.
+
+    A failure before any public destination exists or any copy to one has started raises
+    ``NothingPromoted`` (the original error is its cause), so a caller knows nothing is public.
     """
     _check_part(slug, "slug", allow_slash=True)
     if not names:
@@ -214,9 +223,20 @@ def promote(
         _check_part(name, "name", allow_slash=False)
     base = (public_base or os.getenv("PODCAST_PUBLIC_BASE_URL") or DEFAULT_PUBLIC_BASE).rstrip("/")
     if base.rsplit("/", 1)[-1] != PUBLIC:
-        raise StorageError(f"public base URL {base!r} does not point at the {PUBLIC!r} container")
-    service = service or _service()
+        raise NothingPromoted(f"public base URL {base!r} does not point at the {PUBLIC!r} container")
+    touched: list[str] = []  # names whose public destination exists or whose copy may have started
+    try:
+        return _promote(service or _service(), slug, names, base, sleep, timeout, on_copied, touched)
+    except NothingPromoted:
+        raise
+    except Exception as exc:
+        if not touched:
+            raise NothingPromoted(f"nothing was made public: {exc}") from exc
+        raise
 
+
+def _promote(service, slug, names, base, sleep, timeout, on_copied, touched: list) -> dict[str, str]:
+    """``promote``'s copy loop; appends to ``touched`` before anything public can exist."""
     sources = {}
     for name in names:
         src = service.get_blob_client(STAGING, f"{slug}/{name}")
@@ -232,6 +252,8 @@ def promote(
         dst = service.get_blob_client(PUBLIC, f"{EPISODES_PREFIX}/{slug}/{name}")
         src_md5 = _md5_of(src_props)
         dst_props = _props_or_none(dst)
+        if dst_props is not None:
+            touched.append(name)  # already in the public container
         same = (
             dst_props is not None
             and dst_props.size == src_props.size
@@ -245,6 +267,7 @@ def promote(
             if dst_props is not None and dst_props.copy.status == "pending":
                 # a previous run timed out or died mid-copy: Azure rejects a new copy (409) until it ends
                 _abort(dst, dst_props.copy.id)
+            touched.append(name)
             started = dst.start_copy_from_url(source_url)
             dst_props = _wait_for_copy(dst, (started or {}).get("copy_id"), sleep, timeout)
         want, got = src_props.content_settings, dst_props.content_settings
@@ -257,4 +280,6 @@ def promote(
                 )
             )
         urls[name] = public_url(f"{EPISODES_PREFIX}/{slug}/{name}", base)
+        if on_copied is not None:
+            on_copied(name, urls[name])
     return urls

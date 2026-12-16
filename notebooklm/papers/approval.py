@@ -34,10 +34,15 @@ PROMOTE_FILES = ("audio.mp3", "episode-art.jpg", "infographic.png", "blog-header
 _USED_STATUSES = ("approved", "skipped", "published")
 # Progress markers in ``ep.completed``: each is recorded as soon as that approve step succeeds, so
 # ``skip`` can tell a clean staged episode from one a failed approve already made (partly) public.
+# The ``-ing`` intent markers are saved *before* a public side effect starts, so a failure or crash
+# in the middle of it still leaves a record that something may be public.
+MARK_PROMOTING = "approve:promoting"
 MARK_PROMOTED = "approve:promoted"
 MARK_DESCRIPTION = "approve:description"
+MARK_SCHEDULING = "approve:scheduling"
 MARK_SCHEDULED = "approve:scheduled"
 MARK_PLAYLIST = "approve:playlist"
+APPROVE_PREFIX = "approve:"
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -168,6 +173,12 @@ def _mark(ep: state.EpisodeState, marker: str) -> None:
     state.save_episode(ep)
 
 
+def _unmark(ep: state.EpisodeState, marker: str) -> None:
+    if marker in ep.completed:
+        ep.completed.remove(marker)
+        state.save_episode(ep)
+
+
 def _status_refusal(ep: state.EpisodeState) -> str | None:
     if ep.status == "staged":
         return None
@@ -251,9 +262,22 @@ def approve(code: str, take: str | None, now: datetime) -> str:
             return checked
         slot, names, description, current_description, ghost_client = checked
 
-        # 1. public files (idempotent; skipped when an earlier run already completed them)
+        # 1. public files (idempotent; skipped when an earlier run already completed them). The
+        # intent is saved first and each file is saved the moment it is public, so a copy that
+        # fails part way still leaves a true record for ``skip`` and the next run.
         if not all(n in ep.public_blobs for n in names):
-            ep.public_blobs.update(storage.promote(ep.slug, names))
+            _mark(ep, MARK_PROMOTING)
+
+            def record(name: str, url: str) -> None:
+                ep.public_blobs[name] = url
+                state.save_episode(ep)
+
+            try:
+                ep.public_blobs.update(storage.promote(ep.slug, names, on_copied=record))
+            except storage.NothingPromoted:
+                if not ep.public_blobs:  # storage is sure nothing is public: skip stays possible
+                    _unmark(ep, MARK_PROMOTING)
+                raise
             _mark(ep, MARK_PROMOTED)
 
         # 2. YouTube: description, schedule, playlist. ``ep.take`` is the take now at the top of
@@ -264,6 +288,7 @@ def approve(code: str, take: str | None, now: datetime) -> str:
             ep.take = take
             _mark(ep, MARK_DESCRIPTION)
         publish_now = slot <= now
+        _mark(ep, MARK_SCHEDULING)
         scheduled = yt.schedule_publish(ep.video_id, now if publish_now else slot)
         _mark(ep, MARK_SCHEDULED)
         yt.set_playlist_privacy(yt.ensure_playlist(), "public")
@@ -309,14 +334,31 @@ def _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled) -> str:
 
 
 def _progress_text(ep: state.EpisodeState) -> str | None:
-    """What a failed approve already did, or None when it did nothing public."""
+    """What a failed approve already did, or None when it did nothing public.
+
+    Intent markers count: a step that started but never recorded its end may have made
+    something public, so it is reported as "may already be".
+    """
     done = []
-    if ep.public_blobs or MARK_PROMOTED in ep.completed:
+    public = [n for n in PROMOTE_FILES if n in ep.public_blobs]
+    public += sorted(n for n in ep.public_blobs if n not in PROMOTE_FILES)
+    if public:
+        verb = "is" if len(public) == 1 else "are"
+        text = f"{', '.join(public)} {verb} already in the public podcast container"
+        if MARK_PROMOTED not in ep.completed and MARK_PROMOTING in ep.completed:
+            text += " (the copy stopped part way, so another file may already be public too)"
+        done.append(text)
+    elif MARK_PROMOTED in ep.completed:
         done.append("the episode files are already in the public podcast container")
+    elif MARK_PROMOTING in ep.completed:
+        done.append("copying the episode files to the public podcast container had started, "
+                    "so some may already be public")
     if MARK_DESCRIPTION in ep.completed:
         done.append("your take is already in the YouTube description")
     if MARK_SCHEDULED in ep.completed:
         done.append("the YouTube video is already scheduled or public")
+    elif MARK_SCHEDULING in ep.completed:
+        done.append("scheduling the YouTube video had started, so it may already be scheduled or public")
     if MARK_PLAYLIST in ep.completed:
         done.append('the "Paper to Practice" playlist is already public')
     return "; ".join(done) or None

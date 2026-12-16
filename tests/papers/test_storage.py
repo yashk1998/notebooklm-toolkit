@@ -290,6 +290,60 @@ class PromoteTests(unittest.TestCase):
         self.assertEqual(self.svc.blobs[("podcast", "episodes/ep/a.mp3")]["data"], b"audio")
         self.assertEqual(self.svc.blobs[("podcast", "episodes/ep/cover.png")]["data"], b"png")
 
+    def test_on_copied_reports_each_file_as_soon_as_it_is_public(self):
+        seen = []
+        original = FakeBlobClient.start_copy_from_url
+
+        def second_fails(client, source_url, **kw):
+            if "cover.png" in source_url:
+                raise RuntimeError("copy 2 failed")
+            return original(client, source_url, **kw)
+
+        FakeBlobClient.start_copy_from_url = second_fails
+        self.addCleanup(setattr, FakeBlobClient, "start_copy_from_url", original)
+        with self.assertRaises(RuntimeError):
+            storage.promote("ep", ["a.mp3", "cover.png"], service=self.svc,
+                            public_base="https://pub.example/podcast",
+                            on_copied=lambda name, url: seen.append((name, url)))
+        self.assertEqual(seen, [("a.mp3", "https://pub.example/podcast/episodes/ep/a.mp3")])
+
+    def test_failure_before_any_public_write_is_nothing_promoted(self):
+        with self.assertRaises(storage.NothingPromoted):
+            storage.promote("ep", ["a.mp3", "missing.png"], service=self.svc)
+        self.assertEqual(self.copies(), [])
+
+    def test_failure_once_a_copy_may_have_started_is_not_nothing_promoted(self):
+        original = FakeBlobClient.start_copy_from_url
+
+        def boom(client, source_url, **kw):
+            raise RuntimeError("connection reset")
+
+        FakeBlobClient.start_copy_from_url = boom
+        self.addCleanup(setattr, FakeBlobClient, "start_copy_from_url", original)
+        with self.assertRaises(RuntimeError) as caught:
+            storage.promote("ep", ["a.mp3"], service=self.svc)
+        self.assertNotIsInstance(caught.exception, storage.NothingPromoted)
+
+    def test_existing_public_destination_counts_as_public(self):
+        put(self.svc, "podcast", "episodes/ep/a.mp3", b"stale", "audio/mpeg")  # public, needs a recopy
+
+        def no_key(start, expiry):
+            raise RuntimeError("delegation key refused")
+
+        self.svc.get_user_delegation_key = no_key  # fails before any copy starts
+        with self.assertRaises(RuntimeError) as caught:
+            storage.promote("ep", ["a.mp3"], service=self.svc)
+        self.assertNotIsInstance(caught.exception, storage.NothingPromoted)
+        self.assertEqual(self.copies(), [])
+
+    def test_key_failure_with_no_public_destination_is_nothing_promoted(self):
+        def no_key(start, expiry):
+            raise RuntimeError("delegation key refused")
+
+        self.svc.get_user_delegation_key = no_key
+        with self.assertRaises(storage.NothingPromoted):
+            storage.promote("ep", ["a.mp3"], service=self.svc)
+
     def test_source_is_read_with_short_lived_sas(self):
         storage.promote("ep", ["a.mp3"], service=self.svc)
         q = parse_qs(urlsplit(self.svc.copy_sources[0]).query)
