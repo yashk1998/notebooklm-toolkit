@@ -8,7 +8,8 @@
     python run.py cli/papers.py skip CODE
     python run.py cli/papers.py publish-due
     python run.py cli/papers.py link-blogs
-    python run.py cli/papers.py precheck              # exit 0 when a run has work, else 1
+    python run.py cli/papers.py reminders             # reprint requests whose slot is within 36 h
+    python run.py cli/papers.py precheck              # exit 0 when there is work, else 1
     python run.py cli/papers.py cleanup
     python run.py cli/papers.py --debug <command>     # show full tracebacks on errors
 
@@ -114,6 +115,12 @@ def _precheck(args) -> int:
     return 0 if pipeline.has_work(_now()) else 1
 
 
+def _reminders(args) -> int:
+    texts = pipeline.send_reminders(_now())
+    print("\n\n".join(texts) if texts else "No reminders due.")
+    return 0
+
+
 def _cleanup(args) -> int:
     removed = pipeline.cleanup_local(_now())
     for path in removed:
@@ -152,7 +159,10 @@ def main() -> int:
         .set_defaults(fn=_publish_due)
     sub.add_parser("link-blogs", help="Link newly published blog posts (read-only on Ghost)") \
         .set_defaults(fn=_link_blogs)
-    sub.add_parser("precheck", help="Exit 0 when a run has work, else 1").set_defaults(fn=_precheck)
+    sub.add_parser("reminders", help="Reprint approval requests whose slot is within 36 h (once per slot)") \
+        .set_defaults(fn=_reminders)
+    sub.add_parser("precheck", help="Exit 0 when the daily automation has work, else 1") \
+        .set_defaults(fn=_precheck)
     sub.add_parser("cleanup", help="Delete local media 30 days after publication").set_defaults(fn=_cleanup)
 
     args = parser.parse_args()

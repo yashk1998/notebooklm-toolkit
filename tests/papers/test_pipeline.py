@@ -1014,6 +1014,7 @@ class HasWorkAndCleanupTests(unittest.TestCase):
         with Harness(self):
             self.assertTrue(pipeline.has_work(NOW))
             pipeline.run_week(NOW)
+            pipeline.send_reminders(NOW)  # the Tuesday slot is within the reminder window
             self.assertFalse(pipeline.has_work(NOW))
 
     def test_has_work_for_an_unfinished_episode_even_when_dair_is_down(self):
@@ -1057,6 +1058,105 @@ class HasWorkAndCleanupTests(unittest.TestCase):
             self.assertEqual(load_episode("old").status, "published")  # state untouched
 
 
+FRI_SLOT = datetime(2026, 12, 18, 10, 0, tzinfo=IST)
+THU_0730 = datetime(2026, 12, 17, 7, 30, tzinfo=IST)  # the daily run the day before a Friday slot
+
+
+def awaiting_ep(slug, slot, **kw):
+    """A staged episode whose approval request was already sent."""
+    data = dict(status="staged", approval_code=f"C{slug.upper()[:5]}", completed=list(pipeline.STEPS))
+    data.update(kw)
+    return published_ep(slug, slot, **data)
+
+
+class ReminderTests(unittest.TestCase):
+    def test_due_the_daily_run_before_the_slot_and_only_once(self):
+        with Harness(self):
+            save_episode(awaiting_ep("fri", FRI_SLOT))
+            self.assertEqual(pipeline.reminders_due(THU_0730 - timedelta(days=1)), [])  # 50.5 h ahead
+            self.assertEqual([ep.slug for ep in pipeline.reminders_due(THU_0730)], ["fri"])  # 26.5 h
+            texts = pipeline.send_reminders(THU_0730)
+            self.assertEqual(len(texts), 1)
+            self.assertIn("Reminder", texts[0])
+            self.assertIn("approve CFRI", texts[0])
+            self.assertIn("skip CFRI", texts[0])
+            self.assertEqual(pipeline.send_reminders(THU_0730), [])
+            self.assertEqual(pipeline.reminders_due(FRI_SLOT - timedelta(hours=2, minutes=30)), [])
+
+    def test_a_missed_day_before_run_reminds_on_the_slot_day(self):
+        with Harness(self):
+            save_episode(awaiting_ep("fri", FRI_SLOT))
+            fri_0730 = FRI_SLOT - timedelta(hours=2, minutes=30)
+            self.assertEqual([ep.slug for ep in pipeline.reminders_due(fri_0730)], ["fri"])
+
+    def test_only_staged_episodes_with_a_sent_request_and_a_slot_ahead(self):
+        with Harness(self):
+            save_episode(awaiting_ep("due", FRI_SLOT))
+            save_episode(awaiting_ep("approved", FRI_SLOT, status="approved"))
+            save_episode(awaiting_ep("skipped", FRI_SLOT, status="skipped"))
+            save_episode(awaiting_ep("unsent", FRI_SLOT, completed=list(pipeline.STEPS[:-1])))
+            save_episode(awaiting_ep("passed", THU_0730 - timedelta(hours=1)))
+            save_episode(awaiting_ep("far", FRI_SLOT + timedelta(days=4)))
+            self.assertEqual([ep.slug for ep in pipeline.reminders_due(THU_0730)], ["due"])
+
+    def test_reminding_changes_only_the_reminder_marker(self):
+        with Harness(self) as h:
+            save_episode(awaiting_ep("fri", FRI_SLOT))
+            pipeline.send_reminders(THU_0730)
+            ep = load_episode("fri")
+            self.assertEqual(ep.status, "staged")
+            self.assertEqual(ep.approval_code, "CFRI")
+            self.assertIn(f"reminder:{FRI_SLOT.isoformat()}", ep.completed)
+            self.assertFalse((h.root / "uploads" / "fri" / "approval-request.txt").exists())
+
+    def test_an_episode_approved_while_reminding_gets_no_reminder(self):
+        with Harness(self):
+            save_episode(awaiting_ep("fri", FRI_SLOT))
+            stale = pipeline.reminders_due(THU_0730)
+            save_episode(awaiting_ep("fri", FRI_SLOT, status="approved"))
+            with mock.patch.object(pipeline, "reminders_due", return_value=stale):
+                self.assertEqual(pipeline.send_reminders(THU_0730), [])
+            self.assertEqual(load_episode("fri").status, "approved")
+
+    def test_reminding_needs_an_aware_now(self):
+        with Harness(self):
+            with self.assertRaises(ValueError):
+                pipeline.reminders_due(datetime(2026, 12, 17, 7, 30))
+
+
+def week_processed():
+    """The newest (fake) dair-ai week is already planned, so only reminders or the feed can be work."""
+    state.save_week(state.WeekState(week_id=WEEK.id, completed=["planned"]))
+
+
+class PrecheckWorkTests(unittest.TestCase):
+    def test_a_due_reminder_is_work(self):
+        with Harness(self):
+            week_processed()
+            save_episode(awaiting_ep("fri", FRI_SLOT))
+            self.assertFalse(pipeline.has_work(THU_0730 - timedelta(days=1)))
+            self.assertTrue(pipeline.has_work(THU_0730))
+            pipeline.send_reminders(THU_0730)
+            self.assertFalse(pipeline.has_work(THU_0730))
+
+    def test_an_approved_episode_whose_slot_came_is_work(self):
+        with Harness(self):
+            week_processed()
+            save_episode(awaiting_ep("tue", FRI_SLOT, status="approved"))
+            self.assertFalse(pipeline.has_work(FRI_SLOT - timedelta(minutes=1)))
+            self.assertTrue(pipeline.has_work(FRI_SLOT + timedelta(hours=21, minutes=30)))
+            ep = load_episode("tue")
+            ep.status = "published"
+            save_episode(ep)
+            self.assertFalse(pipeline.has_work(FRI_SLOT + timedelta(hours=21, minutes=30)))
+
+    def test_due_reminders_count_even_when_dair_is_down(self):
+        with Harness(self):
+            save_episode(awaiting_ep("fri", FRI_SLOT))
+            with mock.patch.object(pipeline.dair, "fetch_latest_week", side_effect=OSError("down")):
+                self.assertTrue(pipeline.has_work(THU_0730))
+
+
 class CliTests(unittest.TestCase):
     def cli(self, *argv):
         from cli import papers as cli_papers
@@ -1073,6 +1173,17 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.cli("precheck")[0], 0)
         with mock.patch.object(pipeline, "has_work", return_value=False):
             self.assertEqual(self.cli("precheck")[0], 1)
+
+    def test_reminders_prints_each_due_request_once(self):
+        with Harness(self), mock.patch("cli.papers._now", return_value=THU_0730):
+            save_episode(awaiting_ep("fri", FRI_SLOT))
+            code, out = self.cli("reminders")
+            self.assertEqual(code, 0)
+            self.assertIn("Reminder", out)
+            self.assertIn("approve CFRI", out)
+            code, out = self.cli("reminders")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "No reminders due.")
 
     def test_status_lists_slug_slot_and_status_without_codes(self):
         with Harness(self):

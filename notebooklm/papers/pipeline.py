@@ -86,6 +86,9 @@ RUN_LOCK_FILE = "papers-run.lock"  # under DATA_DIR; one weekly run at a time
 MARK_THUMBNAIL = "stage:thumbnail"
 LINK_DESCRIPTION = "link:description"
 LINK_FEED = "link:feed"
+REMINDER_PREFIX = "reminder:"  # + the slot it reminded about
+# A staged episode's request is posted again on the first daily run within this of its slot.
+REMINDER_WINDOW = timedelta(hours=36)
 # Statuses whose episode keeps its slot (a skipped or stopped episode leaves it free).
 _HOLDS_SLOT = ("planned", "staged", "approved", "published")
 
@@ -954,6 +957,45 @@ def send_request(ep: EpisodeState) -> str:
     return text
 
 
+def _reminder_marker(ep: EpisodeState) -> str:
+    return f"{REMINDER_PREFIX}{ep.slot_iso}"
+
+
+def reminders_due(now: datetime) -> list[EpisodeState]:
+    """Staged episodes, request already sent, whose slot is within ``REMINDER_WINDOW`` and not yet reminded.
+
+    The daily 07:30 run is the only clock: a 36 h window means a 10:00 slot is reminded on the
+    run the day before (26.5 h ahead), or on the slot day's run if that one was missed. A slot
+    that has already passed gets no reminder (approving it publishes at once). Read-only.
+    """
+    _aware(now, "now")
+    return [
+        ep for ep in state.all_episodes()
+        if ep.status == "staged" and _done(ep, "request") and ep.approval_code
+        and now < _slot(ep) <= now + REMINDER_WINDOW
+        and not _done(ep, _reminder_marker(ep))
+    ]
+
+
+def send_reminders(now: datetime) -> list[str]:
+    """The approval request again for each episode ``reminders_due`` names; marks each reminded.
+
+    Changes nothing but the reminder marker: no status, no code, no saved request file.
+    """
+    texts = []
+    for ep in reminders_due(now):
+        hours = round((_slot(ep) - now).total_seconds() / 3600)
+        text = (f"Reminder: still waiting for your reply, about {hours} h before the slot.\n\n"
+                + request_text(ep))
+        ep.completed.append(_reminder_marker(ep))
+        try:
+            _save(ep)  # quietly: the printed texts are posted to the chat verbatim
+        except EpisodeMovedOn:
+            continue  # approved or skipped meanwhile: no reminder
+        texts.append(text)
+    return texts
+
+
 def _finish(ep: EpisodeState, headless: bool) -> None:
     """assemble, stage, request."""
     if not _done(ep, "assemble"):
@@ -1086,8 +1128,15 @@ def _run_week(now: datetime, headless: bool, dry_run: bool) -> list[EpisodeState
 
 
 def has_work(now: datetime) -> bool:
-    """True when a run would do something: an unfinished episode, or a new dair-ai week."""
-    if unfinished_episodes():
+    """True when the daily automation has something to do.
+
+    That is: an unfinished episode, a due approval reminder, an approved episode whose slot
+    has come (``publish_due`` adds it to the feed), or a new dair-ai week.
+    """
+    _aware(now, "now")
+    if unfinished_episodes() or reminders_due(now):
+        return True
+    if any(ep.status == "approved" and _slot(ep) <= now for ep in state.all_episodes()):
         return True
     try:
         week = dair.fetch_latest_week()
