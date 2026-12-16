@@ -56,6 +56,8 @@ UPLOADS_DIR = Path(os.getenv("PAPERS_UPLOADS_DIR") or REPO_DIR / "uploads")
 STEPS = ("notebook", "sources", "brief", "generate", "wait", "download", "assemble", "stage", "request")
 BROWSER_STEPS = STEPS[:6]
 KINDS = ("video", "audio", "infographic")
+# Used when the brief's video format would only "Generate later" (Cinematic, live 2026-12-16).
+VIDEO_FALLBACK_FORMAT = "Explainer"
 # Fixed per-episode blob names (staging: podcast-staging/<slug>/<name>), with content types.
 BLOB_TYPES = {
     "audio.mp3": "audio/mpeg",
@@ -528,10 +530,12 @@ def _brief_step(ep: EpisodeState, d: Path, headless: bool) -> None:
     _mark(ep, "brief")
 
 
-def _trigger(kind: str, page, b: Brief, d: Path) -> None:
+def _trigger(kind: str, page, b: Brief, d: Path) -> str | None:
+    """Trigger one generation; for video, returns the format NotebookLM was given."""
     if kind == "video":
-        generation.trigger_video_overview(
-            page, focus_prompt=b.video_focus, screenshot_dir=d, video_format=b.video_format)
+        return generation.trigger_video_overview(
+            page, focus_prompt=b.video_focus, screenshot_dir=d, video_format=b.video_format,
+            fallback_format=VIDEO_FALLBACK_FORMAT)
     elif kind == "audio":
         length = generation.AUDIO_LENGTH_LONGEST if b.audio_format == "Deep Dive" else None
         generation.trigger_audio_overview(
@@ -564,9 +568,21 @@ def _prepare(ep: EpisodeState, headless: bool) -> None:
             for kind in KINDS:
                 marker = f"generate:{kind}"
                 if not _done(ep, marker):
-                    _trigger(kind, page, b, d)
+                    used = _trigger(kind, page, b, d)
                     _mark(ep, marker)
+                    b = _record_video_format(ep, b, kind, used)
         _mark(ep, "generate")
+
+
+def _record_video_format(ep: EpisodeState, b: Brief, kind: str, used) -> Brief:
+    """Keep brief.json's video format true to what was generated (recent-format variety reads it)."""
+    if kind != "video" or not isinstance(used, str) or not used or used == b.video_format:
+        return b
+    print(f"  [{ep.slug}] video generated as {used} instead of {b.video_format}")
+    b = b.model_copy(update={"video_format": used})
+    _save_brief(ep, b)
+    _save(ep)
+    return b
 
 
 def _wait(ep: EpisodeState, headless: bool) -> bool:
@@ -614,8 +630,9 @@ def _retry(ep: EpisodeState, kinds: list[str], headless: bool) -> None:
         _open(page, ep.notebook_url)
         for kind in kinds:
             print(f"  [{ep.slug}] NotebookLM reports the {kind} generation failed; retrying it once")
-            _trigger(kind, page, b, d)
+            used = _trigger(kind, page, b, d)
             _mark(ep, f"retry:{kind}")
+            b = _record_video_format(ep, b, kind, used)
 
 
 def _wait_step(ep: EpisodeState, headless: bool) -> None:

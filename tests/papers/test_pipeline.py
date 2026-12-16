@@ -371,6 +371,24 @@ class RunWeekTests(unittest.TestCase):
                          pipeline.generation.AUDIO_LENGTH_LONGEST)
         self.assertEqual(h.args["trigger_video_overview"][0]["video_format"], "Explainer")
 
+    def test_a_deferred_video_format_falls_back_and_the_brief_records_it(self):
+        # Live 2026-12-16: Cinematic offered only "Generate later"; Explainer is used instead.
+        with Harness(self) as h:
+            cinematic = lambda chosen, material, recent: make_brief(chosen.title).model_copy(
+                update={"video_format": "Cinematic"})
+            with mock.patch.object(pipeline.brief, "write_brief", h.fake("write_brief", cinematic)), \
+                    mock.patch.object(pipeline.generation, "trigger_video_overview",
+                                      h.fake("trigger_video_overview", "Explainer")):
+                pipeline.run_week(NOW)
+            for kw in h.args["trigger_video_overview"]:
+                self.assertEqual(kw["video_format"], "Cinematic")
+                self.assertEqual(kw["fallback_format"], pipeline.VIDEO_FALLBACK_FORMAT)
+            for slug in (SLUG1, SLUG2):
+                ep = load_episode(slug)
+                self.assertEqual(pipeline._load_brief(ep).video_format, "Explainer")
+                self.assertIn("generate:video", ep.completed)
+            self.assertEqual(h.calls["trigger_video_overview"], 2)
+
     def test_week_already_processed_is_a_no_op(self):
         with Harness(self) as h:
             pipeline.run_week(NOW)
