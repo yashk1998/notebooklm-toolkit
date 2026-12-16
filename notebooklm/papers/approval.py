@@ -256,8 +256,13 @@ def _validate(ep: state.EpisodeState, take: str | None, now: datetime):
     ghost_client = None
     if take:
         current = yt.get_description(ep.video_id)
-        base = _without_take(current, ep.take)  # a take an earlier run already put there
-        description = f"{_youtube_text(take)}\n\n{base}".rstrip("\n")
+        yt_take = _youtube_text(take)
+        if current == yt_take or current.startswith(yt_take + "\n\n"):
+            # Already there: an earlier run updated YouTube but crashed before saving ep.take.
+            description = current
+        else:
+            base = _without_take(current, ep.take)  # a take an earlier run already put there
+            description = f"{yt_take}\n\n{base}".rstrip("\n")
         if yt.description_bytes(description) > yt.MAX_DESCRIPTION:
             over = yt.description_bytes(description) - yt.MAX_DESCRIPTION
             return _refuse(f"your take is too long for the YouTube description by {over} bytes "

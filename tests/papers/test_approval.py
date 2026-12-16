@@ -523,6 +523,23 @@ class PartialFailureTests(ApprovalBase):
         self.assertEqual(self.ghost.calls[-1][3], "Take B.")
         self.assertEqual(load_episode("2026-12-22-some-paper").take, "Take B.")
 
+    def test_take_already_at_the_top_after_a_crash_is_not_prepended_again(self):
+        # A crash after update_description but before the save left the take in YouTube
+        # while ep.take stayed unset.
+        self.desc = "Take A.\n\n" + BASE_DESC
+        self.save()
+        out = approval.approve(CODE, "Take A.", BEFORE)
+        self.assertFalse(out.startswith(approval.REFUSED), out)
+        self.assertEqual(self.desc, "Take A.\n\n" + BASE_DESC)
+        self.assertEqual(self.call("update_description"), [])
+        self.assertEqual(load_episode("2026-12-22-some-paper").take, "Take A.")
+
+    def test_take_matching_only_the_start_of_the_first_paragraph_is_still_prepended(self):
+        self.desc = "Take A. and more of the summary.\n\n" + BASE_DESC
+        self.save()
+        approval.approve(CODE, "Take A.", BEFORE)
+        self.assertTrue(self.desc.startswith("Take A.\n\nTake A. and more"), self.desc)
+
     def test_take_is_not_saved_when_the_description_update_fails(self):
         self.fail["update_description"] = RuntimeError("quota")
         self.save()
