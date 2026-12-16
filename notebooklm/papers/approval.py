@@ -43,6 +43,7 @@ MARK_SCHEDULING = "approve:scheduling"
 MARK_SCHEDULED = "approve:scheduled"
 MARK_PLAYLIST = "approve:playlist"
 APPROVE_PREFIX = "approve:"
+_REMINDER_PREFIX = "reminder:"  # pipeline.REMINDER_PREFIX: the 36 h reminder's marker
 # ``ep.failures`` key: YouTube refused the synthetic-media flag, so it has to be set in Studio.
 SYNTHETIC_FLAG_FAILURE = "synthetic_flag"
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -460,3 +461,34 @@ def skip(code: str) -> str:
         state.save_episode(ep)
     return (f"Skipped: {ep.paper_title}. Nothing was published or scheduled; "
             "the staged files stay private and the code is now spent.")
+
+
+def restage(slug: str, now: datetime) -> state.EpisodeState | str:
+    """Put a skipped episode back up for approval with a fresh code. Returns it, or a refusal.
+
+    Only a ``skipped`` episode qualifies, and only one no approve ever touched (no
+    ``approve:*`` marker, no public file). Its slot is kept: a slot still ahead stays its
+    slot, and a passed one makes the episode late (approving publishes it at once). Its
+    reminder markers are cleared so the 36 h reminder can run again. Changes local state
+    only; the caller sends the new request (``pipeline.send_request``).
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("restage needs a timezone-aware 'now'")
+    with _locked():
+        try:
+            ep = state.load_episode(slug)
+        except ValueError as exc:
+            return _refuse(f"{exc}. Nothing was changed.")
+        except FileNotFoundError:
+            return _refuse(f"no episode {slug!r}. Nothing was changed.")
+        if ep.status != "skipped":
+            return _refuse(f"{ep.slug} is {ep.status}; only a skipped episode can be restaged. "
+                           "Nothing was changed.")
+        if ep.public_blobs or any(m.startswith(APPROVE_PREFIX) for m in ep.completed):
+            return _refuse(f"{ep.slug} has a record of an earlier approval (approve markers or public "
+                           "files), so it is not restaged automatically. Nothing was changed.")
+        ep.approval_code = new_unique_code()
+        ep.completed = [m for m in ep.completed if not m.startswith(_REMINDER_PREFIX)]
+        ep.status = "staged"
+        state.save_episode(ep)
+    return ep

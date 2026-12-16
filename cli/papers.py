@@ -6,6 +6,7 @@
     python run.py cli/papers.py request SLUG          # reprint an approval request
     python run.py cli/papers.py approve CODE [--take "your take"]
     python run.py cli/papers.py skip CODE
+    python run.py cli/papers.py restage SLUG          # a skipped episode, back up for approval
     python run.py cli/papers.py publish-due
     python run.py cli/papers.py link-blogs
     python run.py cli/papers.py reminders             # reprint requests whose slot is within 36 h
@@ -113,6 +114,16 @@ def _skip(args) -> int:
     return _answer(pipeline.approval.skip(args.code))
 
 
+def _restage(args) -> int:
+    result = approval.restage(args.slug, _now())
+    if isinstance(result, str):
+        return _answer(result)
+    late = " Its slot has passed, so approving publishes it at once." if pipeline._slot(result) <= _now() else ""
+    print(f"Restaged {result.slug} with a fresh code.{late}\n")
+    print(pipeline.send_request(result))
+    return 0
+
+
 def _publish_due(args) -> int:
     published = pipeline.publish_due(_now())
     print("Published: " + ", ".join(published) if published else "Nothing due.")
@@ -175,6 +186,10 @@ def main() -> int:
     skip = sub.add_parser("skip", help="Skip a staged episode by its code")
     skip.add_argument("code")
     skip.set_defaults(fn=_skip)
+
+    restage = sub.add_parser("restage", help="Put a skipped episode back up for approval (fresh code)")
+    restage.add_argument("slug")
+    restage.set_defaults(fn=_restage)
 
     sub.add_parser("publish-due", help="Add approved episodes whose slot has come to the feed") \
         .set_defaults(fn=_publish_due)

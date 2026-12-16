@@ -72,6 +72,7 @@ python run.py cli/papers.py status                # each episode: slot, status, 
 python run.py cli/papers.py request SLUG          # reprint a staged episode's approval request
 python run.py cli/papers.py approve CODE [--take "your take"]
 python run.py cli/papers.py skip CODE
+python run.py cli/papers.py restage SLUG          # put a skipped episode back up for approval, with a fresh code
 python run.py cli/papers.py reminders             # reprint requests whose slot is within 36 h, once per slot
 python run.py cli/papers.py publish-due           # add approved episodes whose slot has come to feed.xml
 python run.py cli/papers.py link-blogs            # add a published blog's link to YouTube and the feed (reads Ghost only)
@@ -141,7 +142,11 @@ email approval.
   daily run, whichever comes first. For a late approval it goes live at the
   next 07:30 daily run or Tue/Fri 10:05 publish run.
 - **skip**: publishes nothing. The slot stays empty, the files stay private,
-  and the paper is not marked as covered.
+  and the paper is not marked as covered. To approve it later, Yash asks for
+  `restage SLUG`: the episode is staged again with a fresh code and a new
+  request is printed (and saved to `uploads/<slug>/approval-request.txt`). It
+  keeps its slot; if that slot has passed, approving publishes it at once.
+  `restage` refuses an episode that a part-done approve already touched.
 - Each code works once; it is used up when the episode is approved or skipped.
   A wrong or used code changes nothing.
 - **Reminders:** the daily run posts the request again once, on the first

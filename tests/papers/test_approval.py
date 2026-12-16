@@ -735,3 +735,55 @@ class SyntheticFlagTests(ApprovalBase):
     def test_confirmation_has_no_flag_note_when_youtube_kept_it(self):
         self.save()
         self.assertNotIn("synthetic content", approval.approve(CODE, None, BEFORE))
+
+
+class RestageTests(ApprovalBase):
+    SLUG = "2026-12-22-some-paper"
+
+    def test_restage_a_skipped_episode_with_a_fresh_code(self):
+        self.save(status="skipped", completed=["request", f"reminder:{SLOT.isoformat()}"])
+        with mock.patch.object(approval, "new_code", return_value="NEW234"):
+            ep = approval.restage(self.SLUG, BEFORE)
+        self.assertIsInstance(ep, EpisodeState)
+        saved = load_episode(self.SLUG)
+        self.assertEqual((saved.status, saved.approval_code), ("staged", "NEW234"))
+        self.assertEqual(saved.slot_iso, SLOT.isoformat())  # future slot kept
+        self.assertNotIn(f"reminder:{SLOT.isoformat()}", saved.completed)  # reminded again
+        self.assertEqual(self.log, [])  # nothing external is touched
+
+    def test_restage_keeps_a_passed_slot_so_the_episode_is_late(self):
+        self.save(status="skipped")
+        ep = approval.restage(self.SLUG, AFTER)
+        self.assertEqual(ep.slot_iso, SLOT.isoformat())
+        self.assertLessEqual(datetime.fromisoformat(ep.slot_iso), AFTER)
+
+    def test_the_old_code_stays_spent_and_the_new_one_approves(self):
+        self.save(status="skipped")
+        with mock.patch.object(approval, "new_code", side_effect=["NEW234"]):
+            approval.restage(self.SLUG, BEFORE)
+        self.assertTrue(approval.approve(CODE, None, BEFORE).startswith(approval.REFUSED))
+        out = approval.approve("NEW234", None, BEFORE)
+        self.assertFalse(out.startswith(approval.REFUSED), out)
+
+    def test_refused_unless_skipped(self):
+        for status in ("planned", "staged", "approved", "published", "failed"):
+            with self.subTest(status=status):
+                self.save(status=status)
+                out = approval.restage(self.SLUG, BEFORE)
+                self.assertTrue(out.startswith(approval.REFUSED), out)
+                self.assertIn(status, out)
+                self.assertEqual(load_episode(self.SLUG).status, status)
+
+    def test_refused_with_an_approve_marker_or_public_files(self):
+        for kw in ({"completed": [approval.MARK_PROMOTING]},
+                   {"public_blobs": {"audio.mp3": "https://pub.example/a"}}):
+            with self.subTest(kw=kw):
+                self.save(status="skipped", **kw)
+                out = approval.restage(self.SLUG, BEFORE)
+                self.assertTrue(out.startswith(approval.REFUSED), out)
+                self.assertEqual(load_episode(self.SLUG).status, "skipped")
+
+    def test_refused_for_a_bad_or_unknown_slug(self):
+        for slug in ("../x", "2026-12-22-nope"):
+            with self.subTest(slug=slug):
+                self.assertTrue(approval.restage(slug, BEFORE).startswith(approval.REFUSED))

@@ -1382,6 +1382,36 @@ class CliTests(unittest.TestCase):
             self.assertEqual(pipeline.unfinished_episodes(), [])
             self.assertTrue((h.root / "uploads" / SLUG1 / "approval-request.txt").is_file())
 
+    def test_restage_prints_and_saves_a_fresh_request(self):
+        with Harness(self) as h, mock.patch("cli.papers._now", return_value=NOW):
+            save_episode(awaiting_ep("2026-12-18-x", FRI_SLOT, status="skipped",
+                                     staged_blobs={"audio.mp3": "2026-12-18-x/audio.mp3"}))
+            with mock.patch.object(approval, "new_unique_code", return_value="NEW234"):
+                code, out = self.cli("restage", "2026-12-18-x")
+            saved = (h.root / "uploads" / "2026-12-18-x" / "approval-request.txt").read_text()
+            ep = load_episode("2026-12-18-x")
+        self.assertEqual(code, 0)
+        self.assertEqual(ep.status, "staged")
+        self.assertIn("approve NEW234", out)
+        self.assertIn("approve NEW234", saved)
+        self.assertNotIn("Late:", out)
+        self.assertEqual(approval._REMINDER_PREFIX, pipeline.REMINDER_PREFIX)
+
+    def test_restage_of_a_passed_slot_says_late(self):
+        with Harness(self), mock.patch("cli.papers._now", return_value=FRI_SLOT + timedelta(days=1)), \
+                mock.patch.object(pipeline, "_now", return_value=FRI_SLOT + timedelta(days=1)):
+            save_episode(awaiting_ep("2026-12-18-x", FRI_SLOT, status="skipped"))
+            code, out = self.cli("restage", "2026-12-18-x")
+        self.assertEqual(code, 0)
+        self.assertIn("Late:", out)
+
+    def test_restage_refusal_exits_1(self):
+        with Harness(self):
+            save_episode(awaiting_ep("2026-12-18-x", FRI_SLOT))  # staged, not skipped
+            code, out = self.cli("restage", "2026-12-18-x")
+        self.assertEqual(code, 1)
+        self.assertTrue(out.startswith(approval.REFUSED), out)
+
     def test_request_refuses_a_path_like_slug(self):
         with Harness(self) as h:
             outside = h.root / "data" / "secret.json"

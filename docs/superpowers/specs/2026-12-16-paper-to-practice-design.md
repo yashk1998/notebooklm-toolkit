@@ -274,6 +274,11 @@ touches a published post.
 - Skip: the slot stays empty; the paper is not marked covered; its assets stay
   in staging and it can be approved later for a future free slot (or dropped).
   No substitute paper is generated automatically (no extra generations).
+  *(As built: `cli/papers.py restage SLUG`, run only on Yash's request, puts a
+  skipped episode back to staged with a fresh code and prints a new request.
+  It keeps the episode's slot (the slot date is in its public URLs); a passed
+  slot makes it late, so approval publishes it at once. It refuses an episode
+  with any `approve:*` marker or public file.)*
 - Channel (v1): the "Paper to Practice" bot chat in Orca, plus a macOS
   notification. The weekly automation is a bot automation that runs in that
   chat, so its final message is the approval request; Yash replies there and the

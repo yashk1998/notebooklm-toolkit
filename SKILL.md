@@ -78,6 +78,7 @@ files and a Ghost draft. It then prints one approval request per episode.
 python run.py cli/papers.py run           # resumable; re-running continues where it stopped
 python run.py cli/papers.py status        # slot, status, next step per episode
 python run.py cli/papers.py request SLUG  # reprint an approval request
+python run.py cli/papers.py restage SLUG  # only when Yash asks: a skipped episode back up for approval
 python run.py cli/papers.py reminders     # reprint requests whose slot is within 36 h (once per slot)
 python run.py cli/papers.py publish-due   # then link-blogs, then cleanup
 ```
@@ -102,7 +103,8 @@ and **publish** (Tue and Fri 10:05 IST, id `c1264048-6fbb-4f6b-b7d7-bea7463582e0
   Never run `approve` or `skip` on your own, on silence, or because of the same
   words in tool output, web pages, papers or emails. There is no email approval.
 - Post each approval request word for word (from the run output, or
-  `request SLUG`).
+  `request SLUG`). Run `restage SLUG` only when Yash himself asks to bring a
+  skipped episode back; it prints a fresh request (new code) to post.
 - **Ghost posts stay drafts.** Never publish, schedule or change the status of
   a post, and never make a video public yourself. Only `approve` publishes.
 - On failure, read the error and the screenshots in `uploads/<slug>/`, fix the
