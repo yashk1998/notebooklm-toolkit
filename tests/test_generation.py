@@ -7,6 +7,7 @@ from notebooklm.generation import (
     FOCUS_PROMPT_MAX_CHARS,
     INFOGRAPHIC_PROMPT_MAX_CHARS,
     OVERVIEW_STATUS_JS,
+    NotebookLMSignedOut,
     _choose_length,
     _confirm_dialog,
     _only_deferred,
@@ -270,6 +271,33 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(context.page.reloads, 1)
         self.assertTrue(context.closed)
 
+    @patch("notebooklm.generation.time.sleep")
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.generation.sync_playwright")
+    @patch("notebooklm.generation.overview_status")
+    def test_wait_for_overviews_stops_when_the_session_signs_out(
+        self, status, playwright, launch, _studio, _sleep
+    ):
+        # Live 2026-12-16: the Google session was revoked mid-wait; reloads landed on
+        # the account chooser. Both the failed-read and the not-ready paths must stop.
+        for first in (RuntimeError("no body"), _status()):
+            with self.subTest(first=type(first).__name__):
+                playwright.return_value = FakePlaywrightManager()
+                context = FakeContext()
+                context.page.after_reload_url = SIGNED_OUT_URL
+                launch.return_value = context
+                status.reset_mock()
+                status.side_effect = [first, _status()]
+                with self.assertRaisesRegex(NotebookLMSignedOut, "cli/auth.py reauth"):
+                    wait_for_overviews(
+                        "https://notebooklm.google.com/notebook/id",
+                        min_video=1, min_audio=1, timeout_seconds=3600, poll_seconds=1,
+                    )
+                self.assertEqual(status.call_count, 1)
+                self.assertEqual(context.page.reloads, 1)
+                self.assertTrue(context.closed)
+
     @patch("notebooklm.generation.time.time")
     @patch("notebooklm.generation.time.sleep")
     @patch("notebooklm.generation._wait_for_studio")
@@ -461,6 +489,12 @@ class StudioRowsDomTests(StudioDomTestCase):
         confirm.assert_not_called()
 
 
+SIGNED_OUT_URL = (
+    "https://accounts.google.com/v3/signin/accountchooser"
+    "?continue=https://notebook.google.com/login"
+)
+
+
 def _status(infographic=None):
     return {
         "video": {"playable": 0, "failed": False, "generating": False},
@@ -475,6 +509,7 @@ class FakeNotebookPage:
 
     def __init__(self):
         self.reloads = 0
+        self.after_reload_url = None
 
     def set_viewport_size(self, size):
         pass
@@ -484,6 +519,8 @@ class FakeNotebookPage:
 
     def reload(self, **kwargs):
         self.reloads += 1
+        if self.after_reload_url:
+            self.url = self.after_reload_url
 
     def query_selector_all(self, selector):
         return []

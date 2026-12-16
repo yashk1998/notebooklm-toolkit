@@ -484,6 +484,33 @@ def trigger_infographic(
     _trigger_overview(page, "Infographic", prompt, screenshot_dir)
 
 
+class NotebookLMSignedOut(RuntimeError):
+    """The Google session behind the browser profile is signed out; a human must sign in."""
+
+
+SIGNED_OUT_MESSAGE = (
+    "NotebookLM login expired (Google shows the sign-in page): "
+    "run: python run.py cli/auth.py reauth"
+)
+
+
+def _raise_if_logged_out(page) -> None:
+    if is_logged_out_url(page.url):
+        raise NotebookLMSignedOut(SIGNED_OUT_MESSAGE)
+
+
+def _reload_for_poll(page) -> None:
+    """Reload the notebook for the next poll; a signed-out session stops the wait at once."""
+    try:
+        page.reload(wait_until="domcontentloaded", timeout=30000)
+        _wait_for_studio(page)
+    except Exception as reload_error:
+        print(f"  Reload failed; next poll will retry: {reload_error}")
+    # Live 2026-12-16: a revoked session lands on accounts.google.com; polling it
+    # would spin for the whole timeout.
+    _raise_if_logged_out(page)
+
+
 def wait_for_overviews(
     notebook_url: str,
     min_video: int = 1,
@@ -524,13 +551,10 @@ def wait_for_overviews(
                     if time.time() >= deadline:
                         print(f"  Timed out waiting for overviews (last read failed: {read_error}).")
                         return False
+                    _raise_if_logged_out(page)
                     print(f"  Could not read Studio; next poll will retry: {read_error}")
                     time.sleep(poll_seconds)
-                    try:
-                        page.reload(wait_until="domcontentloaded", timeout=30000)
-                        _wait_for_studio(page)
-                    except Exception as reload_error:
-                        print(f"  Reload failed; next poll will retry: {reload_error}")
+                    _reload_for_poll(page)
                     continue
                 video = status.get("video", {})
                 audio = status.get("audio", {})
@@ -570,11 +594,7 @@ def wait_for_overviews(
                     f"(timeout in {remaining}s)..."
                 )
                 time.sleep(poll_seconds)
-                try:
-                    page.reload(wait_until="domcontentloaded", timeout=30000)
-                    _wait_for_studio(page)
-                except Exception as reload_error:
-                    print(f"  Reload failed; next poll will retry: {reload_error}")
+                _reload_for_poll(page)
         finally:
             context.close()
 
