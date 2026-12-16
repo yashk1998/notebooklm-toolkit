@@ -31,7 +31,7 @@ TAKE_START = "<!-- yash-take -->"
 TAKE_END = "<!-- /yash-take -->"
 TAKE_PLACEHOLDER = f"{TAKE_START}<p><em>Yash's take goes here.</em></p>{TAKE_END}"
 _TAKE_BLOCK = re.compile(re.escape(TAKE_START) + r".*?" + re.escape(TAKE_END), re.DOTALL)
-_TAG_SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_TAG_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _TIMEOUT = 30
 _UPLOAD_TIMEOUT = 120
 
@@ -97,7 +97,10 @@ class GhostClient:
     def _check(resp, what: str) -> dict:
         if not 200 <= resp.status_code < 300:
             raise GhostError(f"Ghost {what} failed: HTTP {resp.status_code}: {resp.text[:300]}")
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as exc:
+            raise GhostError(f"Ghost {what} returned a non-JSON body") from exc
 
     def _get(self, path: str, params: dict | None = None) -> dict:
         resp = self.session.request("GET", self.base + path, headers=self._headers(),
@@ -105,19 +108,25 @@ class GhostClient:
         return self._check(resp, f"GET {path}")
 
     def _write(self, method: str, path: str, payload: dict | None = None, *, files=None, data=None,
-               forbid_status: bool = False, tolerate=()):
+               forbid_status: bool | None = None, tolerate=()):
         """The only function that sends a non-GET request.
 
         Refuses (raising before any I/O) a non-POST/PUT method, any ``status``
-        other than ``"draft"`` anywhere in the payload, and, when
-        ``forbid_status`` is set, any ``status`` at all. HTTP codes in
+        other than ``"draft"`` anywhere in the payload, and any ``status`` key
+        in form ``data``. ``forbid_status`` (default: True for PUT) rejects any
+        ``status`` at all, so a status is only ever sendable on create (POST).
+        HTTP codes in
         ``tolerate`` return None instead of raising.
         """
         if method not in ("POST", "PUT"):
             raise GhostError(f"write method {method} is not allowed")
+        if forbid_status is None:
+            forbid_status = method == "PUT"
         for st in _statuses(payload):
             if forbid_status or st != "draft":
                 raise GhostError(f"refusing to send status {st!r}: posts are draft-only")
+        for st in _statuses(data):
+            raise GhostError(f"refusing to send status {st!r} in form data: posts are draft-only")
         resp = self.session.request(method, self.base + path, headers=self._headers(), json=payload,
                                     files=files, data=data, timeout=_UPLOAD_TIMEOUT if files else _TIMEOUT)
         if resp.status_code in tolerate:
@@ -183,7 +192,7 @@ class GhostClient:
 
     def published_posts_with_tag(self, tag: str) -> list[dict]:
         """Read-only lookup of published posts carrying a tag slug."""
-        if not _TAG_SLUG.match(tag or ""):
+        if not _TAG_SLUG.fullmatch(tag or ""):
             raise ValueError(f"not a tag slug: {tag!r}")
         out = self._get("/posts/", {"filter": f"tag:{tag}+status:published", "limit": "all",
                                     "fields": "id,title,url,slug,published_at"})

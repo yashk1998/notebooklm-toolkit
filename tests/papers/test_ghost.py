@@ -128,13 +128,35 @@ class TestGuard(unittest.TestCase):
             c._write("POST", "/posts/", {"posts": [{"nested": {"status": "published"}}]})
         self.assertEqual(s.calls, [])
 
-    def test_draft_status_allowed_and_forbid_status_blocks_any(self):
+    def test_draft_status_allowed_only_on_post(self):
         c, s = client(lambda m, u, kw: FakeResponse(200, post_body()))
         c._write("POST", "/posts/", {"posts": [{"status": "draft"}]})
         self.assertEqual(len(s.writes), 1)
         with self.assertRaises(GhostError):
             c._write("PUT", "/posts/p1/", {"posts": [{"status": "draft"}]}, forbid_status=True)
         self.assertEqual(len(s.writes), 1)
+
+    def test_put_with_draft_status_refused_by_default(self):
+        # a PUT of status draft could unpublish a published post
+        c, s = client(lambda m, u, kw: FakeResponse(200, post_body()))
+        with self.assertRaises(GhostError):
+            c._write("PUT", "/posts/p1/", {"posts": [{"status": "draft", "updated_at": "x"}]})
+        self.assertEqual(s.calls, [])
+
+    def test_status_in_form_data_refused(self):
+        c, s = client(lambda m, u, kw: FakeResponse(200, {}))
+        for bad in ({"status": "published"}, {"status": "draft"}):
+            with self.assertRaises(GhostError):
+                c._write("POST", "/images/upload/", None, files={"file": ("a.png", b"x", "image/png")}, data=bad)
+        self.assertEqual(s.calls, [])
+
+    def test_non_json_success_body_raises_ghost_error(self):
+        class Html(FakeResponse):
+            def json(self):
+                raise ValueError("not json")
+        c, _ = client(lambda m, u, kw: Html(200))
+        with self.assertRaises(GhostError):
+            c.get_post("p1")
 
     def test_only_post_and_put_allowed(self):
         c, s = client(lambda m, u, kw: FakeResponse(200, {}))
@@ -234,8 +256,9 @@ class TestImagesAndLookup(unittest.TestCase):
 
     def test_bad_tag_slug_rejected(self):
         c, s = client(lambda m, u, kw: FakeResponse(200, {"posts": []}))
-        with self.assertRaises(ValueError):
-            c.published_posts_with_tag("a+status:draft")
+        for bad in ("a+status:draft", "paper\n", ""):
+            with self.assertRaises(ValueError):
+                c.published_posts_with_tag(bad)
         self.assertEqual(s.calls, [])
 
 
