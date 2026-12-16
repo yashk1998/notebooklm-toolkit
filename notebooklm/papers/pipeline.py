@@ -19,6 +19,7 @@ and ``publish_due`` adds approved episodes to the feed once their slot has come.
 the YouTube description and the feed item, reading Ghost without writing to it.
 """
 
+import fcntl
 import html
 import json
 import os
@@ -78,6 +79,7 @@ DAIR_REPO_URL = "https://github.com/dair-ai/AI-Papers-of-the-Week"
 SPOTIFY_PREFIX = "Listen to the podcast: "
 PLAYLIST_PREFIX = "Watch the whole series: "
 BLOG_PREFIX = "Read the blog: "
+RUN_LOCK_FILE = "papers-run.lock"  # under DATA_DIR; one weekly run at a time
 # ``ep.completed`` markers besides STEPS. Approval owns the ``approve:*`` names.
 MARK_THUMBNAIL = "stage:thumbnail"
 LINK_DESCRIPTION = "link:description"
@@ -130,10 +132,28 @@ def _done(ep: EpisodeState, step: str) -> bool:
     return step in ep.completed
 
 
+class EpisodeMovedOn(Exception):
+    """The episode was approved, skipped or published meanwhile; the run leaves it alone."""
+
+
+_FINAL_STATUSES = ("approved", "skipped", "published")
+
+
+def _save(ep: EpisodeState) -> None:
+    """Save ``ep``, but never over a disk copy that an approval or skip has already moved on."""
+    try:
+        disk = state.load_episode(ep.slug)
+    except FileNotFoundError:
+        disk = None
+    if disk is not None and disk.status in _FINAL_STATUSES and ep.status not in _FINAL_STATUSES:
+        raise EpisodeMovedOn(f"{ep.slug} is {disk.status} on disk; leaving it as it is")
+    state.save_episode(ep)
+
+
 def _mark(ep: EpisodeState, step: str) -> None:
     if step not in ep.completed:
         ep.completed.append(step)
-    state.save_episode(ep)
+    _save(ep)
     print(f"  [{ep.slug}] done: {step}")
 
 
@@ -373,7 +393,7 @@ def _plan_week(week: dair.Week, now: datetime, save: bool = True) -> list[Episod
         )
         if save:
             _save_chosen(ep, chosen, _fallback_urls(entries.get(key), chosen.paper_url))
-            state.save_episode(ep)
+            _save(ep)
         episodes.append(ep)
     if save:
         state.save_week(WeekState(
@@ -424,7 +444,7 @@ def _source_urls(ep: EpisodeState) -> list[str]:
             chosen = chosen.model_copy(update={"paper_url": alt})
             _save_chosen(ep, chosen, [u for u in fallbacks if u != alt])
             ep.paper_url = alt
-            state.save_episode(ep)
+            _save(ep)
             urls.append(alt)
         else:
             print(f"  [{ep.slug}] paper URL {paper} does not resolve and there is no working "
@@ -561,7 +581,7 @@ def _failed_kinds(ep: EpisodeState, headless: bool) -> list[str]:
 
 def _stop(ep: EpisodeState, kinds: list[str]) -> None:
     ep.status = "failed"
-    state.save_episode(ep)
+    _save(ep)
     raise PipelineError(
         f"NotebookLM reports the {', '.join(kinds)} generation failed again after one retry, so "
         f"this episode is stopped and no further generations will be made. Check the notebook "
@@ -577,7 +597,7 @@ def _retry(ep: EpisodeState, kinds: list[str], headless: bool) -> None:
         _stop(ep, retried)
     for kind in kinds:
         ep.failures[kind] = max(ep.failures.get(kind, 0), 1)
-    state.save_episode(ep)
+    _save(ep)
     b = _load_brief(ep)
     d = _ep_dir(ep.slug)
     with _browser_page(headless) as page:
@@ -749,10 +769,10 @@ def _ghost_images(client, ep: EpisodeState, d: Path) -> None:
     """Upload the feature image (blog-header.jpg) and the full infographic to Ghost, once each."""
     if not ep.ghost_feature_image:
         ep.ghost_feature_image = client.upload_image(d / "blog-header.jpg")
-        state.save_episode(ep)
+        _save(ep)
     if not ep.ghost_infographic_url:
         ep.ghost_infographic_url = client.upload_image(d / "infographic.png")
-        state.save_episode(ep)
+        _save(ep)
 
 
 def _move_slot_if_passed(ep: EpisodeState) -> None:
@@ -793,7 +813,7 @@ def _stage(ep: EpisodeState) -> None:
         blob = f"{ep.slug}/{name}"
         storage.upload(storage.STAGING, blob, path, content_type)
         ep.staged_blobs[name] = blob
-        state.save_episode(ep)
+        _save(ep)
 
     playlist_id = yt.ensure_playlist()
     b = _load_brief(ep)
@@ -802,25 +822,25 @@ def _stage(ep: EpisodeState) -> None:
         # The feed item reads its description from the brief, so both carry the same text.
         b = b.model_copy(update={"yt_description": description})
         _save_brief(ep, b)
-        state.save_episode(ep)
+        _save(ep)
 
     if not ep.video_id:
         if DISCLOSURE not in description or len(description) > yt.MAX_DESCRIPTION:
             raise RuntimeError("the YouTube description lost the AI disclosure or is over the limit; "
                                "nothing was uploaded")
         ep.video_id = yt.upload_private(d / "video.mp4", b.yt_title, description, b.tags)
-        state.save_episode(ep)
+        _save(ep)
     if not _done(ep, MARK_THUMBNAIL) and "thumbnail" not in ep.failures:
         try:
             yt.set_thumbnail(ep.video_id, d / "thumbnail.jpg")
             _mark(ep, MARK_THUMBNAIL)
         except HttpError as exc:
             ep.failures["thumbnail"] = ep.failures.get("thumbnail", 0) + 1
-            state.save_episode(ep)
+            _save(ep)
             print(f"  [{ep.slug}] YouTube refused the custom thumbnail (not fatal): {exc}")
     if not ep.playlist_item_id:
         ep.playlist_item_id = yt.add_to_playlist(playlist_id, ep.video_id)
-        state.save_episode(ep)
+        _save(ep)
 
     if not ep.ghost_post_id:
         client = _ghost_client()
@@ -833,7 +853,7 @@ def _stage(ep: EpisodeState) -> None:
             [SERIES_TAG, f"{TAG_PREFIX}{ep.slug}"],
             excerpt(summary) or excerpt(ep.paper_title),
         )
-        state.save_episode(ep)
+        _save(ep)
 
     _move_slot_if_passed(ep)
     if not ep.approval_code:
@@ -891,6 +911,23 @@ def next_step(ep: EpisodeState) -> str:
             "skipped": "skipped", "failed": "stopped (needs a human)"}.get(ep.status, ep.status)
 
 
+@contextmanager
+def _run_lock():
+    """Non-blocking exclusive lock for a whole run; yields False when another run holds it."""
+    path = state.DATA_DIR / RUN_LOCK_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        os.close(fd)  # releases the lock
+
+
 def run_week(now: datetime, headless: bool = True, dry_run: bool = False) -> list[EpisodeState]:
     """Plan the newest dair-ai week if it is new, then take every unfinished episode to staged.
 
@@ -900,9 +937,17 @@ def run_week(now: datetime, headless: bool = True, dry_run: bool = False) -> lis
     Returns the episodes worked on (``[]`` when there was nothing to do). With ``dry_run``
     it only plans (saving Claude's selection so it is not asked twice) and prints the plan,
     creating nothing. Raises ``PipelineError`` naming every episode that stopped; the others
-    still finish.
+    still finish. While another run holds the run lock it prints a note and does nothing.
     """
     _aware(now, "now")
+    with _run_lock() as acquired:
+        if not acquired:
+            print("Another Paper to Practice run is in progress; this one does nothing.")
+            return []
+        return _run_week(now, headless, dry_run)
+
+
+def _run_week(now: datetime, headless: bool, dry_run: bool) -> list[EpisodeState]:
     try:
         week = dair.fetch_latest_week()
     except Exception as exc:
@@ -937,32 +982,41 @@ def run_week(now: datetime, headless: bool = True, dry_run: bool = False) -> lis
             print(f"Would continue {ep.slug} at step {next_step(ep)}")
         return episodes
     errors: dict[str, str] = {}
+    left: set[str] = set()
 
-    def guarded(fn, ep):
-        if ep.slug in errors:
+    def guarded(fn, slug):
+        if slug in errors or slug in left:
+            return
+        ep = state.load_episode(slug)  # fresh from disk: an approve/skip may have run meanwhile
+        if ep.status not in ("planned", "staged"):
+            left.add(slug)
             return
         try:
             fn(ep, headless)
+        except EpisodeMovedOn as exc:
+            left.add(slug)
+            print(f"  [{slug}] {exc}")
         except Exception as exc:  # one episode stopping must not stop the other
-            errors[ep.slug] = f"{type(exc).__name__}: {exc}"
-            print(f"  [{ep.slug}] stopped: {errors[ep.slug]}")
+            errors[slug] = f"{type(exc).__name__}: {exc}"
+            print(f"  [{slug}] stopped: {errors[slug]}")
 
-    needs_browser = [ep for ep in episodes if not all(_done(ep, s) for s in BROWSER_STEPS)]
+    slugs = [ep.slug for ep in episodes]
+    needs_browser = [ep.slug for ep in episodes if not all(_done(ep, s) for s in BROWSER_STEPS)]
     if needs_browser:
         with state.BrowserLock(blocking=True):
-            for ep in needs_browser:  # both papers generate in parallel
-                guarded(_prepare, ep)
-            for ep in needs_browser:
-                guarded(_collect, ep)
-    for ep in episodes:
-        guarded(_finish, ep)
+            for slug in needs_browser:  # both papers generate in parallel
+                guarded(_prepare, slug)
+            for slug in needs_browser:
+                guarded(_collect, slug)
+    for slug in slugs:
+        guarded(_finish, slug)
 
     if errors:
         raise PipelineError(
             "episode(s) stopped; fix the cause and re-run to continue:\n"
             + "\n".join(f"- {slug}: {why}" for slug, why in errors.items())
         )
-    return episodes
+    return [state.load_episode(slug) for slug in slugs]
 
 
 def has_work(now: datetime) -> bool:
@@ -991,7 +1045,7 @@ def publish_due(now: datetime) -> list[str]:
     feed.publish_feed(episodes, now)
     for ep in due:
         ep.status = "published"
-        state.save_episode(ep)
+        _save(ep)
     return [ep.slug for ep in due]
 
 
@@ -1032,7 +1086,7 @@ def link_blogs(now: datetime | None = None) -> list[str]:
             if not url:
                 continue
             ep.blog_url = url
-            state.save_episode(ep)
+            _save(ep)
         changed.append(ep.slug)
         if not _done(ep, LINK_DESCRIPTION):
             line = BLOG_PREFIX + ep.blog_url

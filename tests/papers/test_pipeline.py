@@ -394,6 +394,55 @@ class RunWeekTests(unittest.TestCase):
                     self.assertEqual(load_episode(slug).status, "staged")
                 self.assertEqual(h.lock_violations, [])
 
+    def test_a_second_run_while_one_holds_the_run_lock_does_nothing(self):
+        with Harness(self) as h:
+            with pipeline._run_lock() as acquired:
+                self.assertTrue(acquired)
+                self.assertEqual(pipeline.run_week(NOW), [])
+            self.assertEqual(sum(h.calls.values()), 0)
+            self.assertEqual(state.all_episodes(), [])
+            pipeline.run_week(NOW)  # released: the next run works
+            self.assertEqual(load_episode(SLUG1).status, "staged")
+
+    def test_an_approval_made_during_the_run_is_never_reverted(self):
+        with Harness(self):
+            def approve_meanwhile(blob, hours=96):
+                ep = load_episode(SLUG1)
+                if ep.status == "staged":
+                    ep.status = "approved"
+                    ep.completed.append(approval.MARK_PROMOTED)
+                    save_episode(ep)
+                return f"https://sas/{blob}"
+
+            with mock.patch.object(pipeline.storage, "staging_link", approve_meanwhile):
+                pipeline.run_week(NOW)
+            ep1 = load_episode(SLUG1)
+            self.assertEqual(ep1.status, "approved")
+            self.assertIn(approval.MARK_PROMOTED, ep1.completed)
+            self.assertEqual(load_episode(SLUG2).status, "staged")
+
+    def test_an_episode_skipped_on_disk_is_left_alone_by_a_resumed_run(self):
+        with Harness(self, crash={"staging_link"}):
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline.run_week(NOW)
+            ep = load_episode(SLUG1)
+            self.assertEqual(ep.status, "staged")
+            self.assertNotIn("request", ep.completed)
+            ep.status = "skipped"
+            save_episode(ep)
+            pipeline.run_week(NOW)
+            self.assertEqual(load_episode(SLUG1).status, "skipped")
+            self.assertNotIn("request", load_episode(SLUG1).completed)
+
+    def test_saving_never_moves_a_status_backwards(self):
+        with Harness(self):
+            ep = published_ep("a", NOW, status="approved")
+            save_episode(ep)
+            stale = published_ep("a", NOW, status="staged")
+            with self.assertRaises(pipeline.EpisodeMovedOn):
+                pipeline._save(stale)
+            self.assertEqual(load_episode("a").status, "approved")
+
     def test_one_episode_failing_does_not_stop_the_other(self):
         with Harness(self, crash={"extract_material"}) as h:
             with self.assertRaises(pipeline.PipelineError) as ctx:
