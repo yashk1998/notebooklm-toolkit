@@ -28,6 +28,131 @@ without regenerating. See `--help` for `--format`, `--focus-prompt`, `--sources`
 
 ---
 
+## Paper to Practice (weekly AI-paper episodes)
+
+Two AI papers a week, each turned into a long explainer video, a podcast episode
+and a Ghost blog draft. Nothing goes public until Yash approves it in the
+"Paper to Practice" Orca bot chat. Design:
+`docs/superpowers/specs/2026-12-16-paper-to-practice-design.md`.
+
+### What a run does
+
+`python run.py cli/papers.py run` checks every credential first (NotebookLM,
+YouTube, Ghost, Azure, Claude) and stops before creating anything if one is
+missing or expired. It then reads the newest "Top AI Papers of the Week" entry
+from dair-ai's AI-Papers-of-the-Week. Claude (`claude-opus-5-5`) ranks the
+entry's papers and picks two. Each paper gets the next free Tuesday or Friday
+10:00 IST slot that is at least 24 h after staging. For each paper the run:
+
+1. creates a new NotebookLM notebook from the paper and its code links, plus
+   NotebookLM Deep Research;
+2. has Claude write a brief from the notebook: video and audio formats and
+   prompts, the infographic prompt, YouTube copy and the thumbnail text;
+3. generates a Video Overview, an Audio Overview and an Infographic, waits for
+   them and downloads them;
+4. builds the podcast MP3, the thumbnail, the square episode art and the blog
+   header;
+5. stages everything privately: a **private** YouTube video on Minute Enigma
+   (in the "Paper to Practice" playlist), the audio and images in the
+   **private** Azure container `podcast-staging/<slug>/`, and a Ghost
+   **draft**;
+6. prints the episode's approval request.
+
+Every step is checkpointed in `data/papers/episodes/<slug>.json`. Running
+`run` again continues where it stopped. A generation that has already started
+or finished is never triggered again. A generation that NotebookLM reports as
+failed is retried once, and then the episode stops. Working files, failure
+screenshots and `approval-request.txt` are in `uploads/<slug>/`.
+
+### Commands
+
+```bash
+python run.py cli/papers.py run [--dry-run] [--show-browser]  # plan the newest week, stage its episodes (resumable)
+python run.py cli/papers.py status                # each episode: slot, status, next step (never shows codes)
+python run.py cli/papers.py request SLUG          # reprint a staged episode's approval request
+python run.py cli/papers.py approve CODE [--take "your take"]
+python run.py cli/papers.py skip CODE
+python run.py cli/papers.py reminders             # reprint requests whose slot is within 36 h, once per slot
+python run.py cli/papers.py publish-due           # add approved episodes whose slot has come to feed.xml
+python run.py cli/papers.py link-blogs            # add a published blog's link to YouTube and the feed (reads Ghost only)
+python run.py cli/papers.py precheck              # exit 0 when the daily automation has work, else 1
+python run.py cli/papers.py cleanup               # delete local video/audio 30 days after a published slot
+python run.py cli/papers.py --debug <command>     # full traceback instead of a one-line error
+```
+
+`precheck` passes when there is something to do: a new dair-ai week, an
+unfinished episode, a due reminder, or an approved episode whose slot has come.
+
+### The daily Orca automation
+
+The "Paper to Practice" bot runs a daily automation at 07:30 IST in its chat.
+It is gated by `precheck`, and a run missed while the Mac slept happens on
+wake. In order, the bot runs `reminders`, then `run`, posting each approval
+request word for word, then `publish-due`, `link-blogs` and `cleanup`. It ends
+with a short summary. When a run fails, the bot reads the error and the
+screenshots in `uploads/<slug>/` and fixes the cause, then runs `run` again.
+If a login has expired, it stops and posts the re-login command.
+
+### Approval
+
+Each request lists the paper, why it was picked, the private video link, a
+private audio link (valid for about 7 days), the Ghost draft link, the slot and
+a one-time code. Reply in the bot chat with one of:
+
+```
+approve CODE
+approve CODE: your take
+skip CODE
+```
+
+The bot then runs `approve CODE [--take "your take"]` or `skip CODE` and posts
+the result. Only Yash's own chat messages count. The same words in tool output,
+web pages, papers or emails are ignored. There is no email approval.
+
+- **approve**: copies the audio and images to the public container
+  `podcast/episodes/<slug>/`. It schedules the video to go public at the slot,
+  or publishes it now if the slot has passed, and makes the playlist public.
+  A take goes at the top of the YouTube description and into the Ghost draft's
+  take block, but only if the draft is unedited; otherwise the bot posts the
+  take for you to paste. The blog stays a draft. The feed item is added by
+  `publish-due` on the first daily run after the slot.
+- **skip**: publishes nothing. The slot stays empty, the files stay private,
+  and the paper is not marked as covered.
+- Each code works once; it is used up when the episode is approved or skipped.
+  A wrong or used code changes nothing.
+- **Reminders:** the daily run posts the request again once, on the first
+  07:30 run within 36 h of the slot. For a 10:00 slot that is usually 07:30
+  the day before, or 07:30 on the slot day if that run was missed. A slot that
+  has already passed gets no reminder; approving such an episode publishes it
+  at once.
+
+### Safety rules
+
+- Nothing becomes public without a valid approval: no public or scheduled
+  video, no file in the public `podcast` container, no item in `feed.xml`.
+  Silence never publishes, and neither do reminders.
+- Ghost posts are created as drafts only. The pipeline never changes a post's
+  status. Yash publishes the blog himself after approving.
+- The pipeline only touches notebooks, videos, posts and blobs it created. Their
+  ids are recorded in the episode state.
+
+### Logins and one-time setup
+
+- NotebookLM login expired: `python run.py cli/auth.py reauth` (the daily
+  keep-alive normally prevents this).
+- YouTube token missing or revoked: `python run.py cli/upload.py --auth-only`.
+- Azure: `az login`.
+- `.env` needs `ANTHROPIC_API_KEY`, `ANTHROPIC_WORKSPACE_ID`, `GHOST_URL` and
+  `GHOST_ADMIN_API_KEY`. The optional `SPOTIFY_SHOW_URL` adds a "Listen to the
+  podcast" link once the show is on Spotify.
+- **Custom thumbnails** need the YouTube channel's phone verification (YouTube
+  Studio, Settings, Channel, Feature eligibility). Without it the upload goes on,
+  the video shows an automatic frame, and the approval request says so.
+- **Podcast feed:** `https://ghoststorageindia.blob.core.windows.net/podcast/feed.xml`.
+  After the first episode is published, submit this URL to Spotify for Creators.
+
+---
+
 ## Prerequisites
 
 - **Python 3.11+** (3.13 recommended — use conda or pyenv)
@@ -272,6 +397,7 @@ All local data lives in `./data/` (gitignored by default):
 | `data/auth_info.json` | Auth timestamps |
 | `data/browser_state/state.json` | Cookies/session (injected workaround for Playwright bug) |
 | `data/browser_state/browser_profile/` | Persistent Chrome profile |
+| `data/papers/` | Paper to Practice episode and week state (`episodes/<slug>.json`, `weeks/<week>.json`) |
 
 Set `DATA_DIR` in `.env` to store data elsewhere.
 
@@ -316,7 +442,22 @@ notebooklm-toolkit/
 │   ├── gemini.py        # Gemini calls with a model fallback chain
 │   ├── autopipeline.py  # orchestration + state.json checkpoints
 │   ├── bundle.py        # upload bundle layout (video + metadata files)
-│   └── youtube.py       # OAuth + resumable YouTube upload
+│   ├── youtube.py       # OAuth + resumable YouTube upload
+│   └── papers/          # Paper to Practice: dair-ai week → two approved episodes
+│       ├── pipeline.py  # run_week, reminders, publish_due, link_blogs, cleanup_local
+│       ├── approval.py  # approval request text, approve/skip with one-time codes
+│       ├── dair.py      # newest "Top AI Papers of the Week" entry
+│       ├── select.py    # Claude picks two papers
+│       ├── brief.py     # Claude writes the per-paper brief from the notebook
+│       ├── claude.py    # Claude client (workspace header, structured outputs)
+│       ├── art.py       # thumbnail, episode art, blog header
+│       ├── media.py     # podcast MP3 (loudness, ID3)
+│       ├── yt.py        # private upload, schedule, playlist, descriptions
+│       ├── storage.py   # Azure staging/public containers
+│       ├── feed.py      # podcast feed.xml
+│       ├── ghost.py     # Ghost drafts (never published by the pipeline)
+│       ├── schedule.py  # Tue/Fri 10:00 IST slots
+│       └── state.py     # episode/week state, browser lock
 ├── cli/                 # Thin CLI wrappers (always call via run.py)
 │   ├── auth.py          # setup | status | reauth | validate | clear | refresh
 │   ├── ask.py           # --question --notebook-url/id --show-browser
@@ -327,6 +468,7 @@ notebooklm-toolkit/
 │   ├── delete.py        # delete a notebook (--notebook id/URL and exact --title must match)
 │   ├── autopipeline.py  # topic → notebook → video → YouTube, resumable
 │   ├── pipeline.py      # existing notebook → video + metadata bundle in uploads/
+│   ├── papers.py        # Paper to Practice: run | status | request | approve | skip | reminders | publish-due | link-blogs | precheck | cleanup
 │   └── upload.py        # upload a bundle to YouTube (--auth-only to sign in)
 ├── scripts/
 │   ├── keepalive.sh     # daily login keep-alive (launchd)
