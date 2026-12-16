@@ -7,6 +7,7 @@ time so tests can point ``DATA_DIR`` / ``PAPERS_DIR`` at a temporary directory.
 import fcntl
 import json
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -88,13 +89,27 @@ def _weeks_dir() -> Path:
     return PAPERS_DIR / "weeks"
 
 
+_SLUG = re.compile(r"[a-z0-9-]+")
+
+
+def validate_slug(slug: str) -> str:
+    """``slug`` if it is lowercase letters, digits and hyphens only (no ``/``, ``..`` or dots), else ValueError."""
+    if not isinstance(slug, str) or not _SLUG.fullmatch(slug):
+        raise ValueError(f"not an episode slug (lowercase letters, digits and hyphens only): {slug!r}")
+    return slug
+
+
+def _episode_path(slug: str) -> Path:
+    return _episodes_dir() / f"{validate_slug(slug)}.json"
+
+
 def load_episode(slug: str) -> EpisodeState:
-    data = json.loads((_episodes_dir() / f"{slug}.json").read_text(encoding="utf-8"))
+    data = json.loads(_episode_path(slug).read_text(encoding="utf-8"))
     return _from_dict(EpisodeState, data)
 
 
 def save_episode(ep: EpisodeState) -> None:
-    _atomic_write_json(_episodes_dir() / f"{ep.slug}.json", asdict(ep))
+    _atomic_write_json(_episode_path(ep.slug), asdict(ep))
 
 
 def load_week(week_id: str) -> WeekState:

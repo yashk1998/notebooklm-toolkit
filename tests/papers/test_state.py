@@ -132,6 +132,18 @@ class WeekAndRegistryTests(TempDataDirCase):
         save_episode(make_episode(slug="a-paper", title="A"))
         self.assertEqual([e.slug for e in all_episodes()], ["a-paper", "b-paper"])
 
+    def test_slugs_outside_lowercase_digits_and_hyphens_are_refused(self):
+        for bad in ("../etc", "a/b", "..", "", "A-paper", "a.b", "a_b", "a b", "/abs"):
+            with self.subTest(slug=bad):
+                with self.assertRaises(ValueError):
+                    load_episode(bad)
+                with self.assertRaises(ValueError):
+                    save_episode(make_episode(slug=bad))
+        self.assertFalse(any(self.data_dir.rglob("*.json")))
+
+    def test_valid_slug_is_accepted(self):
+        state.validate_slug("2026-12-22-coding-agents-break-rules")
+
     def test_covered_titles_aggregates_staged_approved_published(self):
         for slug, status, title in [
             ("p1", "planned", "Planned"),

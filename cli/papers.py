@@ -74,11 +74,20 @@ def _status(args) -> int:
     return 0
 
 
-def _request(args) -> int:
+def _load(slug: str):
+    """The episode for ``slug``, or None after printing why (bad slug, no such episode)."""
     try:
-        ep = state.load_episode(args.slug)
+        return state.load_episode(slug)
+    except ValueError as error:
+        _err(str(error))
     except FileNotFoundError:
-        _err(f"No episode {args.slug!r}.")
+        _err(f"No episode {slug!r}.")
+    return None
+
+
+def _request(args) -> int:
+    ep = _load(args.slug)
+    if ep is None:
         return 1
     if ep.status != "staged":
         _err(f"{ep.slug} is {ep.status}, not awaiting approval; there is no request to send.")

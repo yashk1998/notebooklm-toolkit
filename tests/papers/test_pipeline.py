@@ -1382,6 +1382,18 @@ class CliTests(unittest.TestCase):
             self.assertEqual(pipeline.unfinished_episodes(), [])
             self.assertTrue((h.root / "uploads" / SLUG1 / "approval-request.txt").is_file())
 
+    def test_request_refuses_a_path_like_slug(self):
+        with Harness(self) as h:
+            outside = h.root / "data" / "secret.json"
+            outside.parent.mkdir(parents=True, exist_ok=True)
+            outside.write_text("{}", encoding="utf-8")
+            for bad in ("../secret", "a/b", "..", "Bad"):
+                with self.subTest(slug=bad):
+                    code, out = self.cli("request", bad)
+                    self.assertEqual(code, 1)
+                    self.assertIn("not an episode slug", self.err)
+                    self.assertEqual(out, "")
+
     def test_request_refuses_an_episode_not_awaiting_approval(self):
         with Harness(self):
             save_episode(published_ep("a", NOW))
