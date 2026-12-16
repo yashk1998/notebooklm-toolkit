@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.identity import AzureCliCredential
 from azure.storage.blob import (
     BlobSasPermissions,
@@ -23,14 +23,17 @@ from azure.storage.blob import (
 )
 
 STAGING = os.getenv("PODCAST_STAGING_CONTAINER", "podcast-staging")
-PUBLIC = os.getenv("PODCAST_STORAGE_CONTAINER", "podcast")
+# Fixed on purpose: PODCAST_PUBLIC_BASE_URL (the public URLs) must point at this container, so it is
+# not env-overridable. Only the private staging container name can be overridden.
+PUBLIC = "podcast"
 DEFAULT_ACCOUNT = "ghoststorageindia"
 DEFAULT_PUBLIC_BASE = "https://ghoststorageindia.blob.core.windows.net/podcast"
 EPISODES_PREFIX = "episodes"
 
 CHUNK = 4 * 1024 * 1024
-MAX_SAS_HOURS = 24 * 7  # user delegation keys live at most 7 days
-CLOCK_SKEW = timedelta(minutes=5)
+MAX_KEY_LIFETIME = timedelta(days=7)  # Azure limit on a user delegation key window
+CLOCK_SKEW = timedelta(minutes=5)  # the key window starts this far in the past
+MAX_SAS_HOURS = int((MAX_KEY_LIFETIME - CLOCK_SKEW).total_seconds() // 3600)  # 167
 PROMOTE_SAS_HOURS = 1
 COPY_TIMEOUT_SECONDS = 600
 COPY_POLL_SECONDS = 2
@@ -89,6 +92,8 @@ def upload(
     content type and cache control. Uploading to the public container publishes the file:
     callers need an approval first.
     """
+    _check_container(container)
+    _check_part(blob, "blob name", allow_slash=True)
     path = Path(path)
     if not path.is_file():
         raise StorageError(f"file to upload not found: {path}")
@@ -106,7 +111,7 @@ def upload(
 
 
 def _delegation(service, hours: int):
-    if not 0 < hours <= MAX_SAS_HOURS:
+    if not isinstance(hours, int) or not 0 < hours <= MAX_SAS_HOURS:
         raise ValueError(f"hours must be between 1 and {MAX_SAS_HOURS}")
     now = datetime.now(timezone.utc)
     start = now - CLOCK_SKEW
@@ -130,18 +135,47 @@ def _read_sas_url(service, container: str, blob: str, key, start, expiry) -> str
 
 def staging_link(blob: str, hours: int = 96, *, service: BlobServiceClient | None = None) -> str:
     """Read-only user-delegation SAS URL for a blob in the private staging container."""
+    _check_part(blob, "blob name", allow_slash=True)
     service = service or _service()
     key, start, expiry = _delegation(service, hours)
     return _read_sas_url(service, STAGING, blob, key, start, expiry)
 
 
-def _check_part(value: str, what: str, allow_slash: bool) -> None:
-    parts = value.split("/")
-    if not value or value.startswith("/") or ".." in parts or "" in parts or (not allow_slash and len(parts) > 1):
+def _check_part(value: str, what: str, allow_slash: bool = False) -> None:
+    """Reject empty values, ``.``/``..``/empty path segments, backslashes and control characters."""
+    parts = value.split("/") if isinstance(value, str) else [""]
+    bad = (
+        not isinstance(value, str)
+        or any(p in ("", ".", "..") for p in parts)
+        or (not allow_slash and len(parts) > 1)
+        or "\\" in value
+        or any(ord(c) < 32 or ord(c) == 127 for c in value)
+    )
+    if bad:
         raise ValueError(f"invalid {what}: {value!r}")
 
 
-def _wait_for_copy(dst, sleep: Callable[[float], None], timeout: float):
+def _check_container(container: str) -> None:
+    if container not in (STAGING, PUBLIC):
+        raise ValueError(f"unknown container: {container!r}")
+
+
+def _discard(client) -> None:
+    try:
+        client.delete_blob()
+    except ResourceNotFoundError:
+        pass
+
+
+def _abort(client, copy_id) -> None:
+    try:
+        client.abort_copy(copy_id)
+    except HttpResponseError:
+        pass  # copy already finished or aborted
+
+
+def _wait_for_copy(dst, copy_id, sleep: Callable[[float], None], timeout: float):
+    """Wait for a copy to succeed; on failure or timeout remove the partial public blob."""
     deadline = time.monotonic() + timeout
     while True:
         props = dst.get_blob_properties()
@@ -149,9 +183,12 @@ def _wait_for_copy(dst, sleep: Callable[[float], None], timeout: float):
         if status == "success":
             return props
         if status != "pending":
+            _discard(dst)
             raise StorageError(f"copy to {dst.url} {status}: {props.copy.status_description}")
         if time.monotonic() >= deadline:
-            raise StorageError(f"copy to {dst.url} still pending after {timeout}s")
+            _abort(dst, copy_id or props.copy.id)
+            _discard(dst)
+            raise StorageError(f"copy to {dst.url} still pending after {timeout}s; aborted and removed")
         sleep(COPY_POLL_SECONDS)
 
 
@@ -175,6 +212,9 @@ def promote(
         raise ValueError("names must not be empty")
     for name in names:
         _check_part(name, "name", allow_slash=False)
+    base = (public_base or os.getenv("PODCAST_PUBLIC_BASE_URL") or DEFAULT_PUBLIC_BASE).rstrip("/")
+    if base.rsplit("/", 1)[-1] != PUBLIC:
+        raise StorageError(f"public base URL {base!r} does not point at the {PUBLIC!r} container")
     service = service or _service()
 
     sources = {}
@@ -202,8 +242,11 @@ def promote(
             if key is None:
                 key, start, expiry = _delegation(service, PROMOTE_SAS_HOURS)
             source_url = _read_sas_url(service, STAGING, f"{slug}/{name}", key, start, expiry)
-            dst.start_copy_from_url(source_url)
-            dst_props = _wait_for_copy(dst, sleep, timeout)
+            if dst_props is not None and dst_props.copy.status == "pending":
+                # a previous run timed out or died mid-copy: Azure rejects a new copy (409) until it ends
+                _abort(dst, dst_props.copy.id)
+            started = dst.start_copy_from_url(source_url)
+            dst_props = _wait_for_copy(dst, (started or {}).get("copy_id"), sleep, timeout)
         want, got = src_props.content_settings, dst_props.content_settings
         if got.content_type != want.content_type or got.cache_control != want.cache_control:
             dst.set_http_headers(
@@ -213,5 +256,5 @@ def promote(
                     content_md5=bytearray(_md5_of(dst_props) or b"") or None,
                 )
             )
-        urls[name] = public_url(f"{EPISODES_PREFIX}/{slug}/{name}", public_base)
+        urls[name] = public_url(f"{EPISODES_PREFIX}/{slug}/{name}", base)
     return urls

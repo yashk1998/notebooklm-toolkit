@@ -2,16 +2,21 @@ import base64
 import hashlib
 import tempfile
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.storage.blob import ContentSettings, UserDelegationKey
 
 from notebooklm.papers import storage
 
 HOST = "https://fake.blob.core.windows.net"
+UNSAFE_NAMES = [
+    "", "/abs", "../podcast/x", "a/../b", "a/./b", "./a", "a//b", "a/", "..", ".",
+    "a\\b", "a\x00b", "a\nb", "a\x7fb",
+]
 
 
 class FakeBlobClient:
@@ -34,7 +39,7 @@ class FakeBlobClient:
         return SimpleNamespace(
             size=len(rec["data"]),
             content_settings=rec["settings"],
-            copy=SimpleNamespace(status=rec.get("copy_status", "success"), status_description=None),
+            copy=SimpleNamespace(status=rec.get("copy_status", "success"), status_description="boom", id="cid"),
         )
 
     def upload_blob(self, data, overwrite=False, content_settings=None, **kw):
@@ -50,15 +55,29 @@ class FakeBlobClient:
         src = self.service.blobs[(container, name)]
         s = src["settings"]
         pending = self.service.pending_polls
+        final = self.service.final_status
         self.service.blobs[(self.container, self.name)] = {
-            "data": src["data"],
+            "data": b"" if final else src["data"],
             "settings": ContentSettings(
                 content_type=s.content_type, cache_control=s.cache_control, content_md5=s.content_md5
             ),
-            "copy_status": "pending" if pending else "success",
+            "copy_status": final or ("pending" if pending else "success"),
         }
-        self._remaining = pending
-        return {"copy_status": "pending" if pending else "success", "copy_id": "x"}
+        return {"copy_status": "pending" if pending else "success", "copy_id": "cid"}
+
+    def abort_copy(self, copy_id, **kw):
+        self.service.calls.append(("abort", self.container, self.name, copy_id))
+        if self.service.abort_error:
+            raise self.service.abort_error
+        rec = self._rec
+        if rec and rec.get("copy_status") == "pending":
+            rec["copy_status"] = "aborted"
+
+    def delete_blob(self, **kw):
+        self.service.calls.append(("delete", self.container, self.name))
+        if (self.container, self.name) not in self.service.blobs:
+            raise ResourceNotFoundError("gone")
+        del self.service.blobs[(self.container, self.name)]
 
     def set_http_headers(self, content_settings=None, **kw):
         self.service.calls.append(("headers", self.container, self.name))
@@ -68,7 +87,9 @@ class FakeBlobClient:
 class FakeService:
     account_name = "fake"
 
-    def __init__(self, pending_polls=0):
+    def __init__(self, pending_polls=0, final_status=None, abort_error=None):
+        self.final_status = final_status
+        self.abort_error = abort_error
         self.blobs = {}
         self.calls = []
         self.copy_sources = []
@@ -189,6 +210,24 @@ class UploadTests(unittest.TestCase):
         p = self.file("big.bin", data)
         self.assertEqual(storage.file_md5(p), hashlib.md5(data).digest())
 
+    def test_unsafe_blob_names_rejected_without_calls(self):
+        p = self.file("a.mp3", b"x")
+        for bad in UNSAFE_NAMES:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                storage.upload(storage.STAGING, bad, p, "audio/mpeg", service=self.svc)
+        self.assertEqual(self.svc.calls, [])
+        self.assertEqual(self.svc.blobs, {})
+
+    def test_staging_cannot_escape_into_public(self):
+        p = self.file("a.mp3", b"x")
+        with self.assertRaises(ValueError):
+            storage.upload(storage.STAGING, "../podcast/x", p, "audio/mpeg", service=self.svc)
+
+    def test_unknown_container_rejected(self):
+        p = self.file("a.mp3", b"x")
+        with self.assertRaises(ValueError):
+            storage.upload("other", "a.mp3", p, "audio/mpeg", service=self.svc)
+
     def test_missing_file_raises(self):
         with self.assertRaises(storage.StorageError):
             storage.upload(storage.STAGING, "s/none", self.tmp / "none", "audio/mpeg", service=self.svc)
@@ -212,7 +251,24 @@ class StagingLinkTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             storage.staging_link("a", hours=24 * 7 + 1, service=FakeService())
         with self.assertRaises(ValueError):
+            storage.staging_link("a", hours=24 * 7, service=FakeService())
+        with self.assertRaises(ValueError):
             storage.staging_link("a", hours=0, service=FakeService())
+
+
+    def test_max_hours_keeps_key_window_within_seven_days(self):
+        svc = FakeService()
+        storage.staging_link("a", hours=storage.MAX_SAS_HOURS, service=svc)
+        start, expiry = svc.key_requests[0]
+        self.assertEqual(storage.MAX_SAS_HOURS, 167)
+        self.assertLessEqual(expiry - start, timedelta(days=7))
+
+    def test_unsafe_blob_names_rejected(self):
+        svc = FakeService()
+        for bad in UNSAFE_NAMES:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                storage.staging_link(bad, service=svc)
+        self.assertEqual(svc.key_requests, [])
 
 
 class PromoteTests(unittest.TestCase):
@@ -281,11 +337,64 @@ class PromoteTests(unittest.TestCase):
         self.assertIn("a.mp3", urls)
         self.assertGreaterEqual(len(sleeps), 1)
 
-    def test_copy_timeout(self):
+    def test_copy_timeout_aborts_and_removes_partial(self):
         svc = FakeService(pending_polls=10**6)
         put(svc, "podcast-staging", "ep/a.mp3", b"audio", "audio/mpeg")
         with self.assertRaises(storage.StorageError):
             storage.promote("ep", ["a.mp3"], service=svc, sleep=lambda s: None, timeout=0)
+        self.assertIn(("abort", "podcast", "episodes/ep/a.mp3", "cid"), svc.calls)
+        self.assertIn(("delete", "podcast", "episodes/ep/a.mp3"), svc.calls)
+        self.assertNotIn(("podcast", "episodes/ep/a.mp3"), svc.blobs)
+
+    def test_timeout_survives_abort_race(self):
+        svc = FakeService(pending_polls=10**6, abort_error=HttpResponseError("already done"))
+        put(svc, "podcast-staging", "ep/a.mp3", b"audio", "audio/mpeg")
+        with self.assertRaises(storage.StorageError):
+            storage.promote("ep", ["a.mp3"], service=svc, sleep=lambda s: None, timeout=0)
+        self.assertNotIn(("podcast", "episodes/ep/a.mp3"), svc.blobs)
+
+    def test_failed_and_aborted_copy_removes_partial_and_raises(self):
+        for status in ("failed", "aborted"):
+            with self.subTest(status=status):
+                svc = FakeService(final_status=status)
+                put(svc, "podcast-staging", "ep/a.mp3", b"audio", "audio/mpeg")
+                with self.assertRaisesRegex(storage.StorageError, status):
+                    storage.promote("ep", ["a.mp3"], service=svc, sleep=lambda s: None)
+                self.assertIn(("delete", "podcast", "episodes/ep/a.mp3"), svc.calls)
+                self.assertNotIn(("podcast", "episodes/ep/a.mp3"), svc.blobs)
+
+    def test_rerun_after_failure_succeeds(self):
+        svc = FakeService(final_status="failed")
+        put(svc, "podcast-staging", "ep/a.mp3", b"audio", "audio/mpeg")
+        with self.assertRaises(storage.StorageError):
+            storage.promote("ep", ["a.mp3"], service=svc)
+        svc.final_status = None
+        urls = storage.promote("ep", ["a.mp3"], service=svc)
+        self.assertIn("a.mp3", urls)
+        self.assertEqual(svc.blobs[("podcast", "episodes/ep/a.mp3")]["data"], b"audio")
+
+    def test_rerun_aborts_leftover_pending_copy_first(self):
+        svc = FakeService()
+        put(svc, "podcast-staging", "ep/a.mp3", b"audio", "audio/mpeg")
+        put(svc, "podcast", "episodes/ep/a.mp3", b"", "audio/mpeg")
+        svc.blobs[("podcast", "episodes/ep/a.mp3")]["copy_status"] = "pending"
+        storage.promote("ep", ["a.mp3"], service=svc)
+        abort = svc.calls.index(("abort", "podcast", "episodes/ep/a.mp3", "cid"))
+        copy = svc.calls.index(("copy", "podcast", "episodes/ep/a.mp3"))
+        self.assertLess(abort, copy)
+        self.assertEqual(svc.blobs[("podcast", "episodes/ep/a.mp3")]["data"], b"audio")
+
+    def test_public_base_must_point_at_public_container(self):
+        with self.assertRaises(storage.StorageError):
+            storage.promote("ep", ["a.mp3"], service=self.svc, public_base="https://pub.example/other")
+        self.assertEqual(self.copies(), [])
+
+    def test_urls_use_env_base_matching_public_container(self):
+        from unittest import mock
+        with mock.patch.dict("os.environ", {"PODCAST_PUBLIC_BASE_URL": "https://x.example/podcast/"}):
+            urls = storage.promote("ep", ["a.mp3"], service=self.svc)
+        self.assertEqual(urls["a.mp3"], "https://x.example/podcast/episodes/ep/a.mp3")
+        self.assertIn(("podcast", "episodes/ep/a.mp3"), self.svc.blobs)
 
     def test_missing_staging_blob_raises_and_copies_nothing(self):
         with self.assertRaises(storage.StorageError):
@@ -293,7 +402,8 @@ class PromoteTests(unittest.TestCase):
         self.assertEqual(self.copies(), [])
 
     def test_rejects_path_escape(self):
-        for slug, names in [("../x", ["a"]), ("ep", ["../a"]), ("ep", ["a/b"]), ("", ["a"]), ("ep", [])]:
+        for slug, names in [("../x", ["a"]), ("ep", ["../a"]), ("ep", ["a/b"]), ("", ["a"]), ("ep", []),
+                            ("ep/./x", ["a"]), ("e\\p", ["a"]), ("ep", ["a\x00"]), ("ep", ["."])]:
             with self.subTest(slug=slug, names=names), self.assertRaises(ValueError):
                 storage.promote(slug, names, service=self.svc)
 
