@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -143,6 +145,20 @@ class WeekAndRegistryTests(TempDataDirCase):
 
     def test_valid_slug_is_accepted(self):
         state.validate_slug("2026-12-22-coding-agents-break-rules")
+
+    def test_one_unreadable_episode_file_is_skipped_with_a_warning(self):
+        save_episode(make_episode(slug="a-paper", title="A"))
+        episodes = self.data_dir / "papers" / "episodes"
+        (episodes / "b-broken.json").write_text("{not json", encoding="utf-8")
+        (episodes / "c-missing-fields.json").write_text('{"slug": "c-missing-fields"}', encoding="utf-8")
+        (episodes / "Bad Name.json").write_text("{}", encoding="utf-8")
+        save_episode(make_episode(slug="d-paper", title="D"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            found = all_episodes()
+        self.assertEqual([e.slug for e in found], ["a-paper", "d-paper"])
+        for name in ("b-broken.json", "c-missing-fields.json", "Bad Name.json"):
+            self.assertIn(name, err.getvalue())
 
     def test_covered_titles_aggregates_staged_approved_published(self):
         for slug, status, title in [

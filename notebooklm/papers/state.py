@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 import re
+import sys
 import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -122,11 +123,22 @@ def save_week(week: WeekState) -> None:
 
 
 def all_episodes() -> list[EpisodeState]:
-    """Every saved episode, sorted by slug (slugs start with the slot date)."""
+    """Every saved episode, sorted by slug (slugs start with the slot date).
+
+    A file that cannot be read as an episode is skipped with a warning naming it on stderr,
+    so one bad file cannot stop every approve, reminder and run.
+    """
     directory = _episodes_dir()
     if not directory.exists():
         return []
-    return [load_episode(p.stem) for p in sorted(directory.glob("*.json"))]
+    episodes = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            episodes.append(load_episode(path.stem))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            print(f"warning: skipping unreadable episode file {path} ({type(exc).__name__}: {exc})",
+                  file=sys.stderr)
+    return episodes
 
 
 def covered_titles() -> list[str]:
