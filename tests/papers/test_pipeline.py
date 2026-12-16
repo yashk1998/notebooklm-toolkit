@@ -146,6 +146,7 @@ class Harness:
         self.wait_results = []
         self.overview = {}
         self.thumbnail_error = None
+        self.flag_rejected = False  # YouTube refuses the synthetic-media flag at upload
         self.blog_posts = {}
         self.preflight_problems = []
         self.descriptions = {}
@@ -232,8 +233,10 @@ class Harness:
         p = mock.patch.object
         n_video = Counter()
 
-        def upload_private(video, title, description, tags):
+        def upload_private(video, title, description, tags, on_flag_rejected=None):
             n_video["n"] += 1
+            if self.flag_rejected and on_flag_rejected is not None:
+                on_flag_rejected()
             return f"vid{n_video['n']}"
 
         patches = [
@@ -558,6 +561,22 @@ class RunWeekTests(unittest.TestCase):
             self.assertIn("thumbnail", ep.failures)
             text = (h.root / "uploads" / SLUG1 / "approval-request.txt").read_text()
             self.assertIn("thumbnail", text.lower())
+
+    def test_a_refused_synthetic_flag_is_recorded_and_named_in_the_request(self):
+        with Harness(self) as h:
+            h.flag_rejected = True
+            pipeline.run_week(NOW)
+            ep = load_episode(SLUG1)
+            self.assertEqual(ep.status, "staged")
+            self.assertEqual(ep.failures.get("synthetic_flag"), 1)
+            text = (h.root / "uploads" / SLUG1 / "approval-request.txt").read_text()
+            self.assertIn("Altered or synthetic content", text)
+            self.assertIn(f"https://studio.youtube.com/video/{ep.video_id}/edit", text)
+
+    def test_an_accepted_synthetic_flag_records_nothing(self):
+        with Harness(self):
+            pipeline.run_week(NOW)
+            self.assertNotIn("synthetic_flag", load_episode(SLUG1).failures)
 
     def test_ghost_draft_body_order_tags_excerpt_and_feature_image(self):
         with Harness(self) as h:

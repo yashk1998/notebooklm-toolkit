@@ -43,6 +43,8 @@ MARK_SCHEDULING = "approve:scheduling"
 MARK_SCHEDULED = "approve:scheduled"
 MARK_PLAYLIST = "approve:playlist"
 APPROVE_PREFIX = "approve:"
+# ``ep.failures`` key: YouTube refused the synthetic-media flag, so it has to be set in Studio.
+SYNTHETIC_FLAG_FAILURE = "synthetic_flag"
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -125,6 +127,8 @@ def request_text(ep: state.EpisodeState) -> str:
     ]
     if ep.video_id:
         lines.append(f"Private video: https://www.youtube.com/watch?v={ep.video_id}")
+        if SYNTHETIC_FLAG_FAILURE in ep.failures:
+            lines.append(f"Note: {_flag_note(ep)}")
     if "audio.mp3" in ep.staged_blobs:
         lines.append(f"Audio (private link, valid for 167 hours, just under 7 days): {storage.staging_link(f'{ep.slug}/audio.mp3', hours=storage.MAX_SAS_HOURS)}")
     ghost_url = (os.getenv("GHOST_URL") or "").rstrip("/")
@@ -154,6 +158,12 @@ def request_text(ep: state.EpisodeState) -> str:
             "Publish the blog only after approving (the draft's video and audio stay broken until then).",
         ]
     return "\n".join(lines)
+
+
+def _flag_note(ep: state.EpisodeState) -> str:
+    return ('YouTube refused the "Altered or synthetic content" flag through the API, so the video '
+            "does not carry it. Set it in YouTube Studio (Details, Altered content: Yes): "
+            f"https://studio.youtube.com/video/{ep.video_id}/edit")
 
 
 def _refuse(message: str) -> str:
@@ -331,7 +341,13 @@ def _apply(ep, take, now, slot, names, description, current_description, ghost_c
         _mark(ep, MARK_DESCRIPTION)
     publish_now = slot <= now
     _mark(ep, MARK_SCHEDULING)
-    scheduled = yt.schedule_publish(ep.video_id, now if publish_now else slot)
+    refused = []
+    scheduled = yt.schedule_publish(ep.video_id, now if publish_now else slot,
+                                    on_flag_rejected=lambda: refused.append(True))
+    if refused:
+        ep.failures[SYNTHETIC_FLAG_FAILURE] = ep.failures.get(SYNTHETIC_FLAG_FAILURE, 0) + 1
+    else:
+        ep.failures.pop(SYNTHETIC_FLAG_FAILURE, None)  # the update just set the flag
     _mark(ep, MARK_SCHEDULED)
     yt.set_playlist_privacy(yt.ensure_playlist(), "public")
     _mark(ep, MARK_PLAYLIST)
@@ -365,6 +381,8 @@ def _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled, ghost_er
                     "Tue/Fri 10:05 publish run if that comes first)." if publish_now
                     else "; the feed item goes live at the slot through the 10:05 publish run "
                     "(or the next 07:30 daily run if the Mac was asleep)."))
+    if SYNTHETIC_FLAG_FAILURE in ep.failures:
+        lines.append(f"AI disclosure: {_flag_note(ep)}")
     lines.append('Playlist "Paper to Practice": public.')
     lines.append("Blog: the Ghost draft stays a draft. Publish it yourself once the video is live.")
     if not take:

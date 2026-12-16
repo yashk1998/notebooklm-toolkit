@@ -8,7 +8,7 @@ import time
 import urllib.parse
 import webbrowser
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 # Google silently adds openid/userinfo scopes when include_granted_scopes=true;
 # oauthlib treats this as a scope-mismatch exception unless relaxed.
@@ -204,8 +204,13 @@ def upload_video(
     made_for_kids: bool = False,
     altered_content: bool = True,
     dry_run: bool = False,
+    on_flag_rejected: Optional[Callable[[], None]] = None,
 ) -> Optional[str]:
-    """Upload bundle_dir/video.mp4 to YouTube. Returns video ID or None on dry-run."""
+    """Upload bundle_dir/video.mp4 to YouTube. Returns video ID or None on dry-run.
+
+    If the API rejects ``containsSyntheticMedia`` the upload is retried without it and
+    ``on_flag_rejected()`` is called, so the caller can ask for the flag to be set in Studio.
+    """
     video_path = bundle_dir / "video.mp4"
     if not video_path.exists():
         raise FileNotFoundError(f"No video.mp4 in {bundle_dir}")
@@ -283,6 +288,8 @@ def upload_video(
             print("  API rejected containsSyntheticMedia; retrying without it.")
             print("  >> Remember to set 'Altered or synthetic content' manually in YouTube Studio.")
             body["status"].pop("containsSyntheticMedia", None)
+            if on_flag_rejected is not None:
+                on_flag_rejected()
             media2 = MediaFileUpload(
                 str(video_path),
                 chunksize=8 * 1024 * 1024,

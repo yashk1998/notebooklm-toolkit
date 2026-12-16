@@ -900,7 +900,12 @@ def _stage(ep: EpisodeState) -> None:
         if DISCLOSURE not in description or len(description) > yt.MAX_DESCRIPTION:
             raise RuntimeError("the YouTube description lost the AI disclosure or is over the limit; "
                                "nothing was uploaded")
-        ep.video_id = yt.upload_private(d / "video.mp4", b.yt_title, description, b.tags)
+        refused = []
+        ep.video_id = yt.upload_private(d / "video.mp4", b.yt_title, description, b.tags,
+                                        on_flag_rejected=lambda: refused.append(True))
+        if refused:  # named in the approval request so Yash sets it in Studio
+            ep.failures[approval.SYNTHETIC_FLAG_FAILURE] = 1
+            print(f"  [{ep.slug}] YouTube refused the synthetic-media flag; set it in YouTube Studio")
         _save(ep)
     if not _done(ep, MARK_THUMBNAIL) and "thumbnail" not in ep.failures:
         try:

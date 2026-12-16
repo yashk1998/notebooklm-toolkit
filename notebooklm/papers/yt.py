@@ -9,9 +9,11 @@ is already in the past, which callers must only reach after a valid approval.
 import json
 import mimetypes
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 
 from notebooklm.papers import state
@@ -22,10 +24,12 @@ CATEGORY_ID = "28"
 MAX_TITLE = 100
 MAX_DESCRIPTION = 5000
 # Status fields videos.update must carry over, since it replaces the whole part.
+# containsSyntheticMedia is not among them: videos.list may not return it (live 2026-12-16),
+# so every status update sets it explicitly (``_with_synthetic_flag``).
 _KEEP_STATUS = (
-    "selfDeclaredMadeForKids", "embeddable", "publicStatsViewable",
-    "license", "containsSyntheticMedia",
+    "selfDeclaredMadeForKids", "embeddable", "publicStatsViewable", "license",
 )
+SYNTHETIC_FLAG = "containsSyntheticMedia"
 _KEEP_SNIPPET = (
     "title", "categoryId", "tags", "defaultLanguage", "defaultAudioLanguage",
 )
@@ -54,8 +58,18 @@ def _get_video(youtube, video_id: str, part: str) -> dict:
     return items[0]
 
 
-def upload_private(video: Path, title: str, description: str, tags: list[str]) -> str:
-    """Upload ``video`` as a private video (category 28, synthetic-media flag on)."""
+def _flag_rejected(error: HttpError) -> bool:
+    text = str(error)
+    return SYNTHETIC_FLAG in text or "syntheticmedia" in text.lower()
+
+
+def upload_private(video: Path, title: str, description: str, tags: list[str],
+                   on_flag_rejected: Callable[[], None] | None = None) -> str:
+    """Upload ``video`` as a private video (category 28, synthetic-media flag on).
+
+    ``on_flag_rejected()`` is called when YouTube refused the synthetic-media flag and the
+    video was uploaded without it (it then has to be set in YouTube Studio).
+    """
     video = Path(video)
     if not video.exists():
         raise FileNotFoundError(video)
@@ -71,6 +85,7 @@ def upload_private(video: Path, title: str, description: str, tags: list[str]) -
             category_id=CATEGORY_ID,
             made_for_kids=False,
             altered_content=True,
+            on_flag_rejected=on_flag_rejected,
         )
 
 
@@ -182,7 +197,8 @@ def add_to_playlist(playlist_id: str, video_id: str) -> str:
     return created["id"]
 
 
-def schedule_publish(video_id: str, at: datetime) -> bool:
+def schedule_publish(video_id: str, at: datetime,
+                     on_flag_rejected: Callable[[], None] | None = None) -> bool:
     """Publish ``video_id`` at ``at`` (tz-aware). Returns True once confirmed.
 
     Future: keep it private and set ``status.publishAt`` (UTC ISO 8601), working
@@ -191,6 +207,9 @@ def schedule_publish(video_id: str, at: datetime) -> bool:
     seconds). Returns False if YouTube did not keep ``publishAt``, so the caller
     can fall back to asking a human to press Publish in Studio. Past or now:
     set it public immediately, with no ``publishAt``.
+
+    The synthetic-media flag is always sent (``videos.update`` replaces the whole status part).
+    If YouTube rejects it, the update is retried without it and ``on_flag_rejected()`` is called.
     """
     if at.tzinfo is None or at.utcoffset() is None:
         raise ValueError("schedule_publish needs a timezone-aware datetime")
@@ -199,14 +218,25 @@ def schedule_publish(video_id: str, at: datetime) -> bool:
     immediate = at_utc <= _now()
     current = _get_video(youtube, video_id, "status").get("status", {})
     status = {k: current[k] for k in _KEEP_STATUS if k in current}
+    status[SYNTHETIC_FLAG] = True
     if immediate:
         status["privacyStatus"] = "public"
     else:
         status["privacyStatus"] = "private"
         status["publishAt"] = at_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    resp = youtube.videos().update(
-        part="status", body={"id": video_id, "status": status}
-    ).execute()
+    try:
+        resp = youtube.videos().update(
+            part="status", body={"id": video_id, "status": status}
+        ).execute()
+    except HttpError as error:
+        if not _flag_rejected(error):
+            raise
+        status.pop(SYNTHETIC_FLAG)
+        resp = youtube.videos().update(
+            part="status", body={"id": video_id, "status": status}
+        ).execute()
+        if on_flag_rejected is not None:
+            on_flag_rejected()
     done = resp.get("status", {})
     if immediate:
         return done.get("privacyStatus") == "public"

@@ -65,10 +65,14 @@ class ApprovalBase(unittest.TestCase):
                 raise self.fail["update_description"]
             self.desc = text
 
-        def schedule(vid, at):
+        self.flag_rejected = False  # YouTube refuses the synthetic-media flag on the status update
+
+        def schedule(vid, at, on_flag_rejected=None):
             self.log.append(("schedule_publish", (vid, at), {}))
             if "schedule_publish" in self.fail:
                 raise self.fail["schedule_publish"]
+            if self.flag_rejected and on_flag_rejected is not None:
+                on_flag_rejected()
             return self.schedule_result
 
         self.promote_fail_at = 0  # index of the first copy that fails when "promote" is in self.fail
@@ -697,12 +701,37 @@ class PartialPromoteTests(ApprovalBase):
         seen = []
         original = approval.yt.schedule_publish
 
-        def spy(vid, at):
+        def spy(vid, at, **kw):
             seen.append(list(load_episode("2026-12-22-some-paper").completed))
-            return original(vid, at)
+            return original(vid, at, **kw)
 
         self.save()
         with mock.patch.object(approval.yt, "schedule_publish", spy):
             approval.approve(CODE, None, BEFORE)
         self.assertIn(approval.MARK_SCHEDULING, seen[0])
         self.assertNotIn(approval.MARK_SCHEDULED, seen[0])
+
+
+class SyntheticFlagTests(ApprovalBase):
+    def test_request_names_a_flag_youtube_refused_at_upload(self):
+        self.save(failures={"synthetic_flag": 1})
+        text = approval.request_text(load_episode("2026-12-22-some-paper"))
+        self.assertIn("Altered or synthetic content", text)
+        self.assertIn("https://studio.youtube.com/video/vid1/edit", text)
+
+    def test_clean_request_has_no_flag_note(self):
+        self.save()
+        self.assertNotIn("synthetic content", approval.request_text(load_episode("2026-12-22-some-paper")))
+
+    def test_flag_refused_while_scheduling_is_recorded_and_in_the_confirmation(self):
+        self.flag_rejected = True
+        self.save()
+        out = approval.approve(CODE, None, BEFORE)
+        self.assertFalse(out.startswith(approval.REFUSED), out)
+        self.assertEqual(load_episode("2026-12-22-some-paper").failures.get("synthetic_flag"), 1)
+        self.assertIn("Altered or synthetic content", out)
+        self.assertIn("https://studio.youtube.com/video/vid1/edit", out)
+
+    def test_confirmation_has_no_flag_note_when_youtube_kept_it(self):
+        self.save()
+        self.assertNotIn("synthetic content", approval.approve(CODE, None, BEFORE))

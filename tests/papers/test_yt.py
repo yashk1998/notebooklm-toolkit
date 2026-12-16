@@ -234,6 +234,49 @@ class ScheduleTests(YtTestBase):
         self.assertEqual(body["status"]["privacyStatus"], "public")
         self.assertNotIn("publishAt", body["status"])
 
+    def test_flag_is_always_sent_even_when_videos_list_omits_it(self):
+        # Live 2026-12-16: videos.list did not return containsSyntheticMedia, and
+        # videos.update(part="status") replaces the whole part, so it must be set explicitly.
+        for at in (NOW + timedelta(hours=2), NOW - timedelta(minutes=1)):
+            with self.subTest(at=at):
+                self.svc.calls.clear()
+                self._video({"privacyStatus": "private", "selfDeclaredMadeForKids": False})
+                yt.schedule_publish("v1", at)
+                body = self.svc.methods("videos", "update")[0]["body"]
+                self.assertIs(body["status"]["containsSyntheticMedia"], True)
+
+    def test_flag_rejected_by_the_api_is_retried_without_it_and_reported(self):
+        self._video({"privacyStatus": "private", "selfDeclaredMadeForKids": False})
+        real = self.svc.answer
+        rejected = []
+
+        def answer(name, method, kw):
+            if (name, method) == ("videos", "update") and "containsSyntheticMedia" in kw["body"]["status"]:
+                raise HttpError(mock.Mock(status=400, reason="bad"), b"invalid containsSyntheticMedia")
+            return real(name, method, kw)
+
+        with mock.patch.object(self.svc, "answer", side_effect=answer):
+            ok = yt.schedule_publish("v1", NOW + timedelta(hours=2), on_flag_rejected=lambda: rejected.append(1))
+        self.assertTrue(ok)
+        self.assertEqual(rejected, [1])
+        bodies = [c["body"] for c in self.svc.methods("videos", "update")]
+        self.assertEqual(len(bodies), 2)
+        self.assertNotIn("containsSyntheticMedia", bodies[1]["status"])
+
+    def test_other_update_errors_are_not_swallowed(self):
+        self._video()
+        err = HttpError(mock.Mock(status=403, reason="quota"), b"quotaExceeded")
+        real = self.svc.answer
+
+        def answer(name, method, kw):
+            if (name, method) == ("videos", "update"):
+                raise err
+            return real(name, method, kw)
+
+        with mock.patch.object(self.svc, "answer", side_effect=answer):
+            with self.assertRaises(HttpError):
+                yt.schedule_publish("v1", NOW + timedelta(hours=2), on_flag_rejected=lambda: None)
+
     def test_naive_datetime_rejected(self):
         self._video()
         with self.assertRaises(ValueError):
@@ -300,6 +343,19 @@ class UploadAndThumbnailTests(YtTestBase):
         self.assertFalse(seen["made_for_kids"])
         self.assertEqual(seen["title_override"], "Title")
         self.assertEqual(seen["tags_override"], ["t1"])
+
+    def test_upload_private_passes_the_flag_rejected_callback(self):
+        video = Path(self.tmp.name) / "clip.mp4"
+        video.write_bytes(b"x")
+        hits = []
+
+        def fake_upload(bundle_dir, **kw):
+            kw["on_flag_rejected"]()
+            return "vidX"
+
+        with mock.patch.object(yt, "upload_video", side_effect=fake_upload):
+            yt.upload_private(video, "T", "D", [], on_flag_rejected=lambda: hits.append(1))
+        self.assertEqual(hits, [1])
 
     def test_upload_private_clips_long_description(self):
         video = Path(self.tmp.name) / "clip.mp4"
