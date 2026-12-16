@@ -10,6 +10,7 @@
     python run.py cli/papers.py link-blogs
     python run.py cli/papers.py reminders             # reprint requests whose slot is within 36 h
     python run.py cli/papers.py precheck              # exit 0 when there is work, else 1
+    python run.py cli/papers.py precheck --publish    # exit 0 when publish-due has an episode to add
     python run.py cli/papers.py cleanup
     python run.py cli/papers.py --debug <command>     # show full tracebacks on errors
 
@@ -112,6 +113,8 @@ def _link_blogs(args) -> int:
 
 
 def _precheck(args) -> int:
+    if args.publish:
+        return 0 if pipeline.has_publish_work(_now()) else 1
     return 0 if pipeline.has_work(_now()) else 1
 
 
@@ -166,8 +169,10 @@ def main() -> int:
         .set_defaults(fn=_link_blogs)
     sub.add_parser("reminders", help="Reprint approval requests whose slot is within 36 h (once per slot)") \
         .set_defaults(fn=_reminders)
-    sub.add_parser("precheck", help="Exit 0 when the daily automation has work, else 1") \
-        .set_defaults(fn=_precheck)
+    pre = sub.add_parser("precheck", help="Exit 0 when the daily automation has work, else 1")
+    pre.add_argument("--publish", action="store_true",
+                     help="Only: an approved episode's slot has come and publish-due has not added it yet")
+    pre.set_defaults(fn=_precheck)
     sub.add_parser("cleanup", help="Delete local media 30 days after publication").set_defaults(fn=_cleanup)
 
     args = parser.parse_args()

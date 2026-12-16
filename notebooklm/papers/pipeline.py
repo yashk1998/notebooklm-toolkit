@@ -1145,9 +1145,7 @@ def has_work(now: datetime) -> bool:
     has come (``publish_due`` adds it to the feed), or a new dair-ai week.
     """
     _aware(now, "now")
-    if unfinished_episodes() or reminders_due(now):
-        return True
-    if any(ep.status == "approved" and _slot(ep) <= now for ep in state.all_episodes()):
+    if unfinished_episodes() or reminders_due(now) or has_publish_work(now):
         return True
     try:
         week = dair.fetch_latest_week()
@@ -1155,6 +1153,15 @@ def has_work(now: datetime) -> bool:
         print(f"precheck: could not read the newest dair-ai week ({exc})", file=sys.stderr)
         return False
     return not _week_planned(week.id)
+
+
+def has_publish_work(now: datetime) -> bool:
+    """True when ``publish_due`` has something to add: an approved episode whose slot has come.
+
+    Reads local state only (no network), for the Tue/Fri 10:05 publish automation's precheck.
+    """
+    _aware(now, "now")
+    return any(ep.status == "approved" and _slot(ep) <= now for ep in state.all_episodes())
 
 
 def _publish_feed(now: datetime) -> str:

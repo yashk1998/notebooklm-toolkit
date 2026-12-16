@@ -1176,6 +1176,19 @@ class PrecheckWorkTests(unittest.TestCase):
             save_episode(ep)
             self.assertFalse(pipeline.has_work(FRI_SLOT + timedelta(hours=21, minutes=30)))
 
+    def test_publish_work_only_for_an_approved_episode_whose_slot_came(self):
+        with Harness(self):
+            save_episode(awaiting_ep("staged", FRI_SLOT - timedelta(days=3)))
+            save_episode(awaiting_ep("done", FRI_SLOT - timedelta(days=3), status="published"))
+            save_episode(awaiting_ep("later", FRI_SLOT + timedelta(days=4), status="approved"))
+            self.assertFalse(pipeline.has_publish_work(FRI_SLOT + timedelta(minutes=5)))
+            save_episode(awaiting_ep("fri", FRI_SLOT, status="approved"))
+            self.assertFalse(pipeline.has_publish_work(FRI_SLOT - timedelta(minutes=1)))
+            self.assertTrue(pipeline.has_publish_work(FRI_SLOT + timedelta(minutes=5)))
+            with mock.patch.object(pipeline.dair, "fetch_latest_week") as fetch:
+                pipeline.has_publish_work(FRI_SLOT + timedelta(minutes=5))
+            fetch.assert_not_called()  # no network: the 10:05 precheck reads local state only
+
     def test_due_reminders_count_even_when_dair_is_down(self):
         with Harness(self):
             save_episode(awaiting_ep("fri", FRI_SLOT))
@@ -1218,6 +1231,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Reminder: one", out)
         self.assertIn("2026-12-18-x: RuntimeError: boom", self.err)
+
+    def test_precheck_publish_exit_codes(self):
+        with mock.patch.object(pipeline, "has_publish_work", return_value=True), \
+                mock.patch.object(pipeline, "has_work", return_value=False):
+            self.assertEqual(self.cli("precheck", "--publish")[0], 0)
+        with mock.patch.object(pipeline, "has_publish_work", return_value=False), \
+                mock.patch.object(pipeline, "has_work", return_value=True):
+            self.assertEqual(self.cli("precheck", "--publish")[0], 1)
 
     def test_status_lists_slug_slot_and_status_without_codes(self):
         with Harness(self):
