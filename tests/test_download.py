@@ -11,7 +11,7 @@ from notebooklm.download import (
     download_infographic,
 )
 
-from tests.studio_dom import StudioDomTestCase, infographic_row
+from tests.studio_dom import StudioDomTestCase, audio_row, infographic_row
 
 ROW_TITLE = "LLM 3-Stage Training Pipeline"
 SERVED_NAME = "LLM_3-Stage_Training_Pipeline.png"
@@ -71,8 +71,8 @@ class DownloadInfographicTests(unittest.TestCase):
     def test_clicks_the_row_the_rows_script_picked_not_the_nth_locator(
         self, playwright, launch, _sleep
     ):
-        # Live 2026-12-16: locator nth order differed from querySelectorAll order,
-        # so nth(index) opened the audio row's menu and saved the audio as the infographic.
+        # Live 2026-12-16: by click time the reported index held the audio row, so
+        # nth(index) opened its menu and saved the audio as the infographic.
         with tempfile.TemporaryDirectory() as tmp:
             page = FakeStudioPage(Path(tmp), rows=[{"index": 2, "title": ROW_TITLE}])
             playwright.return_value = FakePlaywrightManager()
@@ -83,6 +83,39 @@ class DownloadInfographicTests(unittest.TestCase):
             self.assertEqual(page.marked, 2)
             self.assertEqual(page.clicked, ["More:2", "Download"])
             self.assertEqual(saved.suffix, ".png")
+
+    @patch("notebooklm.download.time.sleep")
+    @patch("notebooklm.download.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.download.sync_playwright")
+    def test_rows_that_change_before_the_click_are_read_again(self, playwright, launch, _sleep):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = FakeStudioPage(Path(tmp), rows=[{"index": 1, "title": ROW_TITLE}])
+            page.mark_results = [False, True]
+            playwright.return_value = FakePlaywrightManager()
+            launch.return_value = FakeContext(page)
+
+            saved = download_infographic("https://notebooklm.google.com/notebook/id", tmp)
+
+            self.assertEqual(page.row_reads, 2)
+            self.assertEqual(page.mark_args, [{"index": 1, "title": ROW_TITLE}] * 2)
+            self.assertEqual(page.clicked, ["More:1", "Download"])
+            self.assertEqual(saved.suffix, ".png")
+
+    @patch("notebooklm.download.time.sleep")
+    @patch("notebooklm.download.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.download.sync_playwright")
+    def test_rows_that_keep_changing_download_nothing(self, playwright, launch, _sleep):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = FakeStudioPage(Path(tmp), rows=[{"index": 1, "title": ROW_TITLE}])
+            page.mark_results = [False, False]
+            playwright.return_value = FakePlaywrightManager()
+            launch.return_value = FakeContext(page)
+
+            self.assertIsNone(
+                download_infographic("https://notebooklm.google.com/notebook/id", tmp)
+            )
+            self.assertEqual(page.clicked, [])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
     @patch("notebooklm.download.time.sleep")
     @patch("notebooklm.download.BrowserFactory.launch_persistent_context")
@@ -121,6 +154,18 @@ class DownloadInfographicTests(unittest.TestCase):
 
 class InfographicRowsDomTests(StudioDomTestCase):
     """INFOGRAPHIC_ROWS_JS against a fake Studio DOM in real Chrome."""
+
+    def test_mark_row_tags_only_the_expected_ready_infographic(self):
+        page = self.studio_page(audio_row("Why Agents Ignore Rules"), infographic_row(ROW_TITLE))
+        tagged = f"[{DOWNLOAD_TARGET_ATTR}]"
+        # The index now holds a different row (the audio), or the title changed.
+        self.assertFalse(page.evaluate(MARK_ROW_JS, {"index": 0, "title": ROW_TITLE}))
+        self.assertFalse(page.evaluate(MARK_ROW_JS, {"index": 1, "title": "Another"}))
+        self.assertFalse(page.evaluate(MARK_ROW_JS, {"index": 5, "title": ROW_TITLE}))
+        self.assertEqual(page.locator(tagged).count(), 0)
+        self.assertTrue(page.evaluate(MARK_ROW_JS, {"index": 1, "title": ROW_TITLE}))
+        self.assertEqual(page.locator(tagged).count(), 1)
+        self.assertIn(ROW_TITLE, page.locator(tagged).inner_text())
 
     def test_lists_ready_rows_only_and_keeps_failed_word_titles(self):
         page = self.studio_page(
@@ -192,6 +237,9 @@ class FakeStudioPage:
         self.served = served
         self.clicked = []
         self.marked = None
+        self.mark_args = []
+        self.mark_results = []
+        self.row_reads = 0
 
     def set_viewport_size(self, size):
         pass
@@ -201,13 +249,19 @@ class FakeStudioPage:
 
     def evaluate(self, script, *args):
         if script == MARK_ROW_JS:
-            self.marked = args[0]
+            self.mark_args.append(args[0])
+            if self.mark_results and not self.mark_results.pop(0):
+                return False  # the row at that index is no longer this infographic
+            self.marked = args[0]["index"]
             return True
-        return self.rows if script == INFOGRAPHIC_ROWS_JS else None
+        if script == INFOGRAPHIC_ROWS_JS:
+            self.row_reads += 1
+            return self.rows
+        return None
 
     def locator(self, selector):
         if selector == "artifact-library-item":
-            # Patchright's nth order need not match the page's DOM order.
+            # By click time an index may hold a different row than the rows script saw.
             return FakeLocator([FakeRow(self, i) for i in reversed(range(3))])
         if selector == f"artifact-library-item[{DOWNLOAD_TARGET_ATTR}]":
             return FakeLocator([FakeRow(self, self.marked)] if self.marked is not None else [])

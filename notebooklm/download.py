@@ -260,21 +260,25 @@ INFOGRAPHIC_ROWS_JS = """
 """
 
 
-# Patchright's ``locator("artifact-library-item").nth(i)`` does not follow
-# ``querySelectorAll`` order (live 2026-12-16: nth(2) was the audio row while the
-# rows script reported the infographic at index 2, so the audio was downloaded as
-# the infographic). The chosen row is therefore tagged in the page and located by
-# that attribute.
+# Live 2026-12-16 the audio was saved as the infographic: the click went to the row
+# at the index the rows script had reported, but by then that index held the audio
+# row. Studio's row order is not stable across loads and re-renders (two loads of
+# the same notebook listed the rows in different orders), so an index is only a
+# hint. MARK_ROW_JS checks that the row at the index is still the ready infographic
+# with the expected title, tags it, and the click locates the tag; when the row
+# changed it returns false and the caller re-reads the rows.
 DOWNLOAD_TARGET_ATTR = "data-p2p-download-target"
 MARK_ROW_JS = """
-(index) => {
+(target) => {
+""" + STUDIO_ROW_JS + """
     document.querySelectorAll('[%(attr)s]').forEach(r => r.removeAttribute('%(attr)s'));
-    const row = document.querySelectorAll('artifact-library-item')[index];
-    if (!row) return false;
+    const row = document.querySelectorAll('artifact-library-item')[target.index];
+    if (!row || !isInfographicRow(row) || infographicGenerating(row) || rowFailed(row)) return false;
+    if (rowTitle(row) !== target.title) return false;
     row.setAttribute('%(attr)s', '1');
     return true;
 }
-""" % {"attr": DOWNLOAD_TARGET_ATTR}
+""".replace("%(attr)s", DOWNLOAD_TARGET_ATTR)
 INFOGRAPHIC_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
 
@@ -314,6 +318,24 @@ def _wait_for_infographic_rows(page, timeout_seconds: float = 30) -> list:
         time.sleep(1)
 
 
+def _mark_infographic_row(page, attempts: int = 2) -> Optional[dict]:
+    """Tag the newest ready infographic row for the click; re-read the rows if it moved."""
+    for attempt in range(1, attempts + 1):
+        rows = _wait_for_infographic_rows(page)
+        if not rows:
+            print("  No finished infographic found in Studio.")
+            return None
+        # Studio lists newest items first.
+        target = rows[0]
+        if page.evaluate(MARK_ROW_JS, {"index": target["index"], "title": target.get("title") or ""}):
+            return target
+        print(f"  The Studio rows changed before the click (attempt {attempt} of {attempts}); "
+              "reading them again.")
+        time.sleep(2)
+    print("  Could not pin down the infographic row; nothing was downloaded.")
+    return None
+
+
 def download_infographic(
     notebook_url: str,
     output_dir: str,
@@ -346,18 +368,11 @@ def download_infographic(
                 print("Not authenticated.")
                 return None
 
-            rows = _wait_for_infographic_rows(page)
-            if not rows:
-                print("  No finished infographic found in Studio.")
+            target = _mark_infographic_row(page)
+            if target is None:
                 return None
-            # Studio lists newest items first.
-            target = rows[0]
             title = target.get("title") or "infographic"
             print(f"  Downloading infographic: '{title}'")
-
-            if not page.evaluate(MARK_ROW_JS, target["index"]):
-                print("  The infographic row disappeared before it could be downloaded.")
-                return None
             row = page.locator(f"artifact-library-item[{DOWNLOAD_TARGET_ATTR}]").first
             before = {f.resolve() for f in output_path.iterdir() if f.is_file()}
             row.get_by_role("button", name="More").first.click(timeout=5000)
