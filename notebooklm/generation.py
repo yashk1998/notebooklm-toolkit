@@ -10,6 +10,13 @@ from patchright.sync_api import sync_playwright
 from notebooklm.browser import BrowserFactory
 from notebooklm.config import is_logged_out_url
 
+# Customize Audio Overview dialog, verified live 2026-12-16: the Length dropdown
+# offers "Short", "Default" (preselected) and "Long", and the focus textarea
+# ("What should the AI hosts focus on in this episode?") has maxlength 5000,
+# silently truncating anything longer.
+AUDIO_LENGTH_LONGEST = "Long"
+FOCUS_PROMPT_MAX_CHARS = 5000
+
 
 def _expand_studio_sections(page) -> None:
     for aria_label in ("Audio Overview", "Video Overview"):
@@ -199,6 +206,43 @@ def _choose_format(dialog, section: str, overview_format: Optional[str]) -> None
     print(f"  {section} format: {overview_format}.")
 
 
+def _choose_length(dialog, section: str, overview_length: Optional[str]) -> None:
+    """Pick ``overview_length`` from the dialog's Length dropdown by visible label."""
+    if not overview_length:
+        return
+    dropdown = _first_visible(
+        dialog.get_by_role("button", name=re.compile(r"^\s*Length\b", re.I))
+    )
+    if dropdown is None:
+        dropdown = _first_visible(dialog.locator("button[aria-labelledby*='episodeLength']"))
+    if dropdown is None:
+        raise RuntimeError(
+            f"{section} length {overview_length!r} requested, but the Length dropdown was not found."
+        )
+    dropdown.click(timeout=5000)
+    time.sleep(1)
+    # The menu renders in a page-level overlay, outside the dialog element.
+    page = dialog.page
+    options = page.locator("[role='menuitemradio'], [role='option'], mat-option")
+    offered = []
+    for index in range(options.count()):
+        option = options.nth(index)
+        if not option.is_visible():
+            continue
+        label = (option.inner_text() or "").strip().split("\n")[0].strip()
+        offered.append(label)
+        if label.lower() == overview_length.lower():
+            option.click(timeout=5000)
+            time.sleep(0.5)
+            print(f"  {section} length: {overview_length}.")
+            return
+    page.keyboard.press("Escape")
+    raise RuntimeError(
+        f"{section} length {overview_length!r} not offered in the Length dropdown "
+        f"(saw {offered})."
+    )
+
+
 def _confirm_dialog(dialog, section: str, focus_prompt: Optional[str]) -> None:
     if focus_prompt:
         fields = dialog.locator(
@@ -252,6 +296,7 @@ def _trigger_overview(
     focus_prompt: Optional[str],
     screenshot_dir: Optional[Path],
     overview_format: Optional[str] = None,
+    overview_length: Optional[str] = None,
 ) -> None:
     try:
         _wait_for_studio(page, timeout_seconds=15)
@@ -263,6 +308,7 @@ def _trigger_overview(
         dialog = _open_customize_dialog(page, section)
         if dialog is not None:
             _choose_format(dialog, section, overview_format)
+            _choose_length(dialog, section, overview_length)
             _confirm_dialog(dialog, section, focus_prompt)
             return
 
@@ -303,12 +349,23 @@ def trigger_audio_overview(
     page,
     focus_prompt: Optional[str] = None,
     screenshot_dir: Optional[Path] = None,
+    audio_format: Optional[str] = "Deep Dive",
+    audio_length: Optional[str] = None,
 ) -> None:
     """Trigger Audio Overview generation in an open notebook page.
 
-    The dialog offers Deep Dive, Brief and Immersive; NotebookLM's default is kept.
+    ``audio_format`` is one of the dialog's formats: Deep Dive, Brief or
+    Immersive. ``audio_length`` is a Length dropdown label ("Short", "Default"
+    or ``AUDIO_LENGTH_LONGEST``). None keeps NotebookLM's default for either.
     """
-    _trigger_overview(page, "Audio Overview", focus_prompt, screenshot_dir)
+    if focus_prompt and len(focus_prompt) > FOCUS_PROMPT_MAX_CHARS:
+        raise ValueError(
+            f"Audio focus prompt is {len(focus_prompt)} characters; the dialog "
+            f"accepts at most {FOCUS_PROMPT_MAX_CHARS}."
+        )
+    _trigger_overview(
+        page, "Audio Overview", focus_prompt, screenshot_dir, audio_format, audio_length
+    )
 
 
 def wait_for_overviews(
