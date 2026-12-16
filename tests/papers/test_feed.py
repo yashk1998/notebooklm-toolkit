@@ -299,6 +299,15 @@ class BuildFeedTests(FeedTestCase):
         )  # brief text is HTML-escaped inside the description
         self.assertIn(DISCLOSURE, desc)
 
+    def test_spotify_link_not_repeated_when_the_description_has_it(self):
+        spotify = "https://open.spotify.com/show/abc"
+        brief = make_brief().model_copy(update={
+            "yt_description": f"About it.\n\nListen to the podcast: {spotify}\n\n{DISCLOSURE}"})
+        ep = make_ep(brief_path=self.brief_path(brief))
+        with mock.patch.dict("os.environ", {"SPOTIFY_SHOW_URL": spotify}):
+            desc = items(build_feed([ep], NOW))[0].findtext("description")
+        self.assertEqual(desc.count(spotify), 1)
+
     def test_optional_links_omitted_when_unknown(self):
         desc = items(build_feed([make_ep(brief_path=self.brief_path())], NOW))[
             0

@@ -161,7 +161,7 @@ def _item_description(ep: EpisodeState, brief: Brief | None) -> str:
     if _is_https(ep.blog_url):
         parts.append(_link("Read the write-up", ep.blog_url))
     spotify = _env("SPOTIFY_SHOW_URL")
-    if _is_https(spotify):
+    if _is_https(spotify) and spotify not in text:  # the pipeline may already link it in the text
         parts.append(_link("Follow on Spotify", spotify))
     if brief:
         links = [s for s in brief.sources if _is_https(s.url)]
