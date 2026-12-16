@@ -6,3 +6,7 @@ google-auth>=2.29.0
 google-auth-oauthlib>=1.2.0
 google-auth-httplib2>=0.2.0
 google-genai>=0.8.0
+anthropic>=2.21.0
+pillow>=13.0.0
+azure-storage-blob>=12.31.1
+azure-identity>=1.27.1
