@@ -9,6 +9,8 @@ from notebooklm.download import (
     download_infographic,
 )
 
+from tests.studio_dom import StudioDomTestCase, infographic_row
+
 ROW_TITLE = "LLM 3-Stage Training Pipeline"
 SERVED_NAME = "LLM_3-Stage_Training_Pipeline.png"
 
@@ -78,6 +80,27 @@ class DownloadInfographicTests(unittest.TestCase):
                 download_infographic("https://notebooklm.google.com/notebook/id", tmp)
             )
             self.assertEqual(page.clicked, [])
+
+
+class InfographicRowsDomTests(StudioDomTestCase):
+    """INFOGRAPHIC_ROWS_JS against a fake Studio DOM in real Chrome."""
+
+    def test_lists_ready_rows_only_and_keeps_failed_word_titles(self):
+        page = self.studio_page(
+            infographic_row("", details="based on 1 source", generating=True),
+            infographic_row("Agent Benchmarks", details="Generation failed · Try again"),
+            infographic_row("Why Agents Failed"),
+        )
+        self.assertEqual(
+            page.evaluate(INFOGRAPHIC_ROWS_JS),
+            [{"index": 2, "title": "Why Agents Failed"}],
+        )
+
+    def test_failed_only_row_gives_nothing_to_download(self):
+        page = self.studio_page(
+            infographic_row("Agent Benchmarks", details="Couldn't generate · Try again")
+        )
+        self.assertEqual(page.evaluate(INFOGRAPHIC_ROWS_JS), [])
 
 
 class FakeElement:

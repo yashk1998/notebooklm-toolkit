@@ -9,6 +9,7 @@ from patchright.sync_api import sync_playwright
 
 from notebooklm.browser import BrowserFactory
 from notebooklm.config import is_logged_out_url
+from notebooklm.generation import STUDIO_ROW_JS
 
 
 def close_overlays(page):
@@ -246,25 +247,16 @@ def download_all_media(
 
 # Studio rows for finished infographics, verified live 2026-12-16. A row reads
 # "stacked_bar_chart | Unread | <title> | 1 source · 1m ago | more_vert": no Play
-# button (it is an image), so download_all_media never sees it. Its open button
-# carries aria-description="Infographic"; while generating, the row reads
-# "progress_activity | Generating Infographic... | based on 1 source".
+# button (it is an image), so download_all_media never sees it. Generating and
+# failed rows are skipped using the same predicates as OVERVIEW_STATUS_JS.
 INFOGRAPHIC_ROWS_JS = """
-() => Array.from(document.querySelectorAll('artifact-library-item')).map((row, index) => {
-    const text = row.innerText || '';
-    const open = row.querySelector('[aria-description]');
-    const kind = ((open && open.getAttribute('aria-description')) || '').trim().toLowerCase();
-    const icon = (text.trim().split('\\n')[0] || '').trim();
-    const generating = !!row.querySelector('[data-generating="true"]')
-        || /^\\s*generating infographic/im.test(text);
-    const title = row.querySelector('[data-testid="artifact-title"]');
-    return {
-        index,
-        title: title ? title.innerText.trim() : '',
-        infographic: kind === 'infographic' || icon === 'stacked_bar_chart',
-        generating,
-    };
-}).filter(row => row.infographic && !row.generating)
+() => {
+""" + STUDIO_ROW_JS + """
+    return Array.from(document.querySelectorAll('artifact-library-item'))
+        .map((row, index) => ({row, index}))
+        .filter(({row}) => isInfographicRow(row) && !infographicGenerating(row) && !rowFailed(row))
+        .map(({row, index}) => ({index, title: rowTitle(row)}));
+}
 """
 
 

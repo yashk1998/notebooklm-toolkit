@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import patch
 
+from tests.studio_dom import StudioDomTestCase, audio_row, infographic_row
 from notebooklm.generation import (
     AUDIO_LENGTH_LONGEST,
     FOCUS_PROMPT_MAX_CHARS,
@@ -277,6 +278,48 @@ class FakeDialog:
 
     def locator(self, selector):
         return FakeLocator([self.page.dropdown])
+
+
+class StudioRowsDomTests(StudioDomTestCase):
+    """OVERVIEW_STATUS_JS against a fake Studio DOM in real Chrome."""
+
+    def test_status_js_counts_failed_word_in_title_as_ready(self):
+        page = self.studio_page(infographic_row("Why Agents Failed and How to Try Again"))
+        self.assertEqual(
+            overview_status(page)["infographic"],
+            {"ready": 1, "generating": False, "failed": False},
+        )
+
+    def test_status_js_reads_failure_outside_title(self):
+        page = self.studio_page(
+            infographic_row("Agent Benchmarks", details="Generation failed · Try again")
+        )
+        self.assertEqual(
+            overview_status(page)["infographic"],
+            {"ready": 0, "generating": False, "failed": True},
+        )
+
+    def test_status_js_reads_generating_infographic_row(self):
+        page = self.studio_page(infographic_row("", details="based on 1 source", generating=True))
+        self.assertEqual(
+            overview_status(page)["infographic"],
+            {"ready": 0, "generating": True, "failed": False},
+        )
+
+    def test_status_js_ignores_failed_word_in_audio_title(self):
+        page = self.studio_page(audio_row("Why Agents Failed"))
+        self.assertEqual(
+            overview_status(page)["audio"],
+            {"playable": 1, "failed": False, "generating": False},
+        )
+
+    @patch("notebooklm.generation._confirm_dialog")
+    @patch("notebooklm.generation._open_customize_dialog")
+    def test_trigger_infographic_skips_ready_row_titled_failed(self, open_dialog, confirm):
+        page = self.studio_page(infographic_row("Why Agents Failed"))
+        trigger_infographic(page, prompt="Highlight the three key results.")
+        open_dialog.assert_not_called()
+        confirm.assert_not_called()
 
 
 def _status(infographic=None):

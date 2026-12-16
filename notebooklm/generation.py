@@ -56,8 +56,38 @@ def overview_status(page) -> dict:
 # 1 source · 1m ago" with no Play button; their open button carries
 # aria-description="Infographic". While generating, the row reads
 # "progress_activity | Generating Infographic... | based on 1 source".
+#
+# Shared by OVERVIEW_STATUS_JS and download.INFOGRAPHIC_ROWS_JS so both agree on
+# what a ready, generating or failed row is. Failure words are matched on the
+# row text with the AI-written title removed: a finished infographic titled
+# "Why Agents Failed" is ready, not failed (misreading it would re-trigger).
+STUDIO_ROW_JS = """
+    const rowTitle = row => {
+        const title = row.querySelector('[data-testid="artifact-title"]');
+        return title ? (title.innerText || '').trim() : '';
+    };
+    const rowTextWithoutTitle = row => {
+        const text = row.innerText || '';
+        const title = rowTitle(row);
+        return (title ? text.replace(title, ' ') : text).toLowerCase();
+    };
+    const rowFailed = row =>
+        /failed|try again|could not generate|couldn't generate/.test(rowTextWithoutTitle(row));
+    const isInfographicRow = row => {
+        const open = row.querySelector('[aria-description]');
+        if (open && (open.getAttribute('aria-description') || '').trim().toLowerCase() === 'infographic') return true;
+        const text = rowTextWithoutTitle(row);
+        return /^\\s*stacked_bar_chart\\s*$/.test(text.trim().split('\\n')[0] || '')
+            || /^\\s*generating infographic/m.test(text);
+    };
+    const infographicGenerating = row =>
+        !!row.querySelector('[data-generating="true"]')
+        || /^\\s*generating infographic/m.test(rowTextWithoutTitle(row));
+"""
+
 OVERVIEW_STATUS_JS = """
 () => {
+""" + STUDIO_ROW_JS + """
     const visible = el => !!(el && el.offsetParent);
     const kindOf = raw => {
         const text = (raw || '').toLowerCase();
@@ -71,11 +101,6 @@ OVERVIEW_STATUS_JS = """
         let node = el;
         for (let depth = 0; depth < 6 && node.parentElement; depth++) node = node.parentElement;
         return node;
-    };
-    const isInfographicRow = (row, text) => {
-        const open = row.querySelector('[aria-description]');
-        if (open && (open.getAttribute('aria-description') || '').trim().toLowerCase() === 'infographic') return true;
-        return /^\\s*stacked_bar_chart\\s*$/m.test(text.split('\\n')[0] || '') || /^\\s*generating infographic/m.test(text);
     };
     const result = {
         video: {playable: 0, failed: false, generating: false},
@@ -98,12 +123,11 @@ OVERVIEW_STATUS_JS = """
     }
     for (const row of document.querySelectorAll('artifact-library-item')) {
         const text = (row.innerText || '').toLowerCase();
-        const failed = /failed|try again|could not generate|couldn't generate/.test(text);
-        if (isInfographicRow(row, text)) {
+        const failed = rowFailed(row);
+        if (isInfographicRow(row)) {
             if (failed) result.infographic.failed = true;
-            else if (row.querySelector('[data-generating="true"]') || /^\\s*generating infographic/m.test(text)) {
-                result.infographic.generating = true;
-            } else result.infographic.ready += 1;
+            else if (infographicGenerating(row)) result.infographic.generating = true;
+            else result.infographic.ready += 1;
             continue;
         }
         const kind = kindOf(text);
