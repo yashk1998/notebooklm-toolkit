@@ -8,7 +8,7 @@ The API key is scoped to an organization, so every request must carry the
 import os
 
 import anthropic
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 MODEL = "claude-opus-5-5"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -47,14 +47,25 @@ def structured(
     Refusals are retried server-side on the default fallback model; a refusal
     that survives the fallbacks raises ``RuntimeError``. Streaming is used
     because ``MAX_TOKENS`` is large.
+
+    The schema goes in ``output_config.format`` and the reply is validated here
+    rather than through the SDK's ``output_format`` helper: that helper parses
+    every text block as it closes, before ``stop_reason`` is known, so a
+    refusal, a truncated reply or an intermediate prose block (server tools
+    such as web search) would raise a pydantic error instead of this contract.
     """
     kwargs: dict = {
         "model": MODEL,
         "max_tokens": MAX_TOKENS,
         "system": system,
         "messages": [{"role": "user", "content": user}],
-        "output_format": output_model,
-        "output_config": {"effort": effort},
+        "output_config": {
+            "effort": effort,
+            "format": {
+                "type": "json_schema",
+                "schema": anthropic.transform_schema(output_model),
+            },
+        },
         "betas": [FALLBACK_BETA],
         "fallbacks": "default",
     }
@@ -69,10 +80,21 @@ def structured(
             f"Claude refused the request (even after fallbacks): "
             f"{getattr(message, 'stop_details', None)}"
         )
-    for block in reversed(message.content):
-        parsed = getattr(block, "parsed_output", None) if block.type == "text" else None
-        if parsed is not None:
-            return parsed
-    raise RuntimeError(
-        f"Claude returned no structured output (stop_reason={message.stop_reason})"
-    )
+    if message.stop_reason == "max_tokens":
+        raise RuntimeError(
+            f"Claude output was truncated at max_tokens={MAX_TOKENS}; "
+            "the structured reply is incomplete"
+        )
+    texts = [block.text for block in message.content if block.type == "text"]
+    if not texts:
+        raise RuntimeError(
+            f"Claude returned no text output (stop_reason={message.stop_reason})"
+        )
+    try:
+        # The final text block carries the JSON; earlier ones are prose.
+        return output_model.model_validate_json(texts[-1])
+    except ValidationError as exc:
+        raise RuntimeError(
+            f"Claude returned invalid structured output "
+            f"(stop_reason={message.stop_reason}): {exc}"
+        ) from exc

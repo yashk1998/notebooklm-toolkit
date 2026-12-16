@@ -1,7 +1,10 @@
+import json
 import os
 import unittest
 from unittest import mock
 
+import anthropic
+import httpx2
 from pydantic import BaseModel
 
 from notebooklm.papers import claude
@@ -34,60 +37,119 @@ class MakeClientTests(unittest.TestCase):
         self.assertEqual(client.default_headers["anthropic-workspace-id"], "wrkspc_test")
 
 
-class _FakeStream:
-    def __init__(self, message):
-        self._message = message
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def get_final_message(self):
-        return self._message
+def _sse(events):
+    return "".join(
+        f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events
+    ).encode()
 
 
-def _message(stop_reason="end_turn", parsed=None):
-    block = mock.Mock(type="text", parsed_output=parsed)
-    return mock.Mock(stop_reason=stop_reason, content=[mock.Mock(type="thinking"), block])
+def _stream_events(blocks, stop_reason):
+    """Canned SSE events: blocks is a list of ("thinking"|"text", text)."""
+    events = [{
+        "type": "message_start",
+        "message": {
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "model": "claude-opus-5-5", "content": [], "stop_reason": None,
+            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    }]
+    for i, (kind, text) in enumerate(blocks):
+        if kind == "text":
+            start, delta = {"type": "text", "text": ""}, {"type": "text_delta", "text": text}
+        else:
+            start = {"type": "thinking", "thinking": "", "signature": ""}
+            delta = {"type": "thinking_delta", "thinking": text}
+        events.append({"type": "content_block_start", "index": i, "content_block": start})
+        if text:
+            events.append({"type": "content_block_delta", "index": i, "delta": delta})
+        events.append({"type": "content_block_stop", "index": i})
+    events.append({
+        "type": "message_delta",
+        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+        "usage": {"output_tokens": 5},
+    })
+    events.append({"type": "message_stop"})
+    return events
 
 
 class StructuredTests(unittest.TestCase):
-    def _run(self, message, **kwargs):
-        client = mock.Mock()
-        client.beta.messages.stream.return_value = _FakeStream(message)
+    """structured() driven through the real SDK stream accumulator."""
+
+    def _call(self, blocks, stop_reason="end_turn", **kwargs):
+        sent = {}
+
+        def handler(request):
+            sent["body"] = json.loads(request.content)
+            sent["headers"] = request.headers
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_sse(_stream_events(blocks, stop_reason)),
+            )
+
+        client = anthropic.Anthropic(
+            api_key="sk-test",
+            default_headers={"anthropic-workspace-id": "wrkspc_test"},
+            http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+        )
         with mock.patch.object(claude, "make_client", return_value=client):
             result = claude.structured(Answer, "sys", "usr", **kwargs)
-        return result, client.beta.messages.stream.call_args.kwargs
+        return result, sent
 
-    def test_returns_parsed_model_with_expected_request(self):
-        result, sent = self._run(_message(parsed=Answer(ok=True)))
+    def test_returns_validated_model_with_expected_request(self):
+        result, sent = self._call([("thinking", ""), ("text", '{"ok": true}')])
         self.assertEqual(result, Answer(ok=True))
-        self.assertEqual(sent["model"], "claude-opus-5-5")
-        self.assertEqual(sent["system"], "sys")
-        self.assertEqual(sent["messages"], [{"role": "user", "content": "usr"}])
-        self.assertIs(sent["output_format"], Answer)
-        self.assertEqual(sent["output_config"], {"effort": "high"})
-        self.assertEqual(sent["fallbacks"], "default")
-        self.assertEqual(sent["betas"], ["server-side-fallback-2026-07-01"])
-        self.assertNotIn("tools", sent)
-        self.assertNotIn("thinking", sent)
+        body = sent["body"]
+        self.assertEqual(body["model"], "claude-opus-5-5")
+        self.assertEqual(body["system"], "sys")
+        self.assertEqual(body["messages"], [{"role": "user", "content": "usr"}])
+        self.assertEqual(body["fallbacks"], "default")
+        self.assertEqual(body["output_config"]["effort"], "high")
+        fmt = body["output_config"]["format"]
+        self.assertEqual(fmt["type"], "json_schema")
+        self.assertEqual(fmt["schema"]["required"], ["ok"])
+        self.assertNotIn("thinking", body)
+        self.assertNotIn("tools", body)
+        self.assertEqual(sent["headers"]["anthropic-beta"], "server-side-fallback-2026-07-01")
+        self.assertEqual(sent["headers"]["anthropic-workspace-id"], "wrkspc_test")
 
     def test_passes_tools_and_effort_through(self):
         tools = [{"type": "web_search_20250305", "name": "web_search"}]
-        _, sent = self._run(_message(parsed=Answer(ok=True)), tools=tools, effort="medium")
-        self.assertEqual(sent["tools"], tools)
-        self.assertEqual(sent["output_config"], {"effort": "medium"})
+        _, sent = self._call(
+            [("text", '{"ok": true}')], tools=tools, effort="medium"
+        )
+        self.assertEqual(sent["body"]["tools"], tools)
+        self.assertEqual(sent["body"]["output_config"]["effort"], "medium")
 
-    def test_refusal_after_fallbacks_raises(self):
+    def test_uses_final_text_block_when_earlier_blocks_are_prose(self):
+        result, _ = self._call(
+            [("text", "Searching the web first."), ("text", '{"ok": false}')]
+        )
+        self.assertEqual(result, Answer(ok=False))
+
+    def test_refusal_with_empty_text_raises_runtime_error(self):
         with self.assertRaises(RuntimeError) as ctx:
-            self._run(_message(stop_reason="refusal"))
+            self._call([("text", "")], stop_reason="refusal")
         self.assertIn("refus", str(ctx.exception).lower())
 
-    def test_missing_parsed_output_raises(self):
+    def test_refusal_with_prose_text_raises_runtime_error(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self._call([("text", "I can't help with that.")], stop_reason="refusal")
+        self.assertIn("refus", str(ctx.exception).lower())
+
+    def test_truncated_json_raises_runtime_error(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self._call([("text", '{"ok": tr')], stop_reason="max_tokens")
+        self.assertIn("truncated", str(ctx.exception))
+
+    def test_invalid_json_raises_runtime_error(self):
+        with self.assertRaises(RuntimeError) as ctx:
+            self._call([("text", "not json")])
+        self.assertIn("invalid structured output", str(ctx.exception))
+
+    def test_no_text_block_raises_runtime_error(self):
         with self.assertRaises(RuntimeError):
-            self._run(_message(parsed=None))
+            self._call([("thinking", "")])
 
 
 if __name__ == "__main__":
