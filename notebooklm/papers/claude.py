@@ -14,6 +14,9 @@ MODEL = "claude-opus-5-5"
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 # Thinking counts toward max_tokens, so leave room for it plus a long answer.
 MAX_TOKENS = 64000
+# Server tools (web search) pause a long turn with stop_reason "pause_turn";
+# resend it to continue, but never loop forever.
+MAX_PAUSE_CONTINUATIONS = 5
 
 
 def _require_env(name: str) -> str:
@@ -53,6 +56,13 @@ def structured(
     every text block as it closes, before ``stop_reason`` is known, so a
     refusal, a truncated reply or an intermediate prose block (server tools
     such as web search) would raise a pydantic error instead of this contract.
+
+    A turn that server tools pause (``stop_reason == "pause_turn"``) is resumed
+    by appending every paused response, unchanged, as an assistant message and
+    resending; the last ``container`` id seen is carried on later requests
+    (web search uses server-side code execution). After
+    ``MAX_PAUSE_CONTINUATIONS`` resumes a still-paused turn raises
+    ``RuntimeError``.
     """
     kwargs: dict = {
         "model": MODEL,
@@ -72,8 +82,29 @@ def structured(
     if tools:
         kwargs["tools"] = tools
 
-    with make_client().beta.messages.stream(**kwargs) as stream:
-        message = stream.get_final_message()
+    client = make_client()
+    container_id: str | None = None
+    for resumes in range(MAX_PAUSE_CONTINUATIONS + 1):
+        with client.beta.messages.stream(**kwargs) as stream:
+            message = stream.get_final_message()
+        if message.stop_reason != "pause_turn":
+            break
+        if resumes == MAX_PAUSE_CONTINUATIONS:
+            raise RuntimeError(
+                f"Claude turn still paused (pause_turn) after "
+                f"{MAX_PAUSE_CONTINUATIONS} resumes"
+            )
+        # Keep every paused response: a later one can depend on an earlier
+        # server tool call. No extra user message; the server resumes itself.
+        kwargs["messages"] = [
+            *kwargs["messages"],
+            {"role": "assistant", "content": message.content},
+        ]
+        container = getattr(message, "container", None)
+        if container is not None:
+            container_id = container.id
+        if container_id:
+            kwargs["container"] = container_id
 
     if message.stop_reason == "refusal":
         raise RuntimeError(

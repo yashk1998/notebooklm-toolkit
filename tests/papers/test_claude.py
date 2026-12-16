@@ -43,16 +43,18 @@ def _sse(events):
     ).encode()
 
 
-def _stream_events(blocks, stop_reason):
+def _stream_events(blocks, stop_reason, container_id=None):
     """Canned SSE events: blocks is a list of ("thinking"|"text", text)."""
-    events = [{
-        "type": "message_start",
-        "message": {
-            "id": "msg_1", "type": "message", "role": "assistant",
-            "model": "claude-opus-5-5", "content": [], "stop_reason": None,
-            "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
-        },
-    }]
+    message = {
+        "id": "msg_1", "type": "message", "role": "assistant",
+        "model": "claude-opus-5-5", "content": [], "stop_reason": None,
+        "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    if container_id:
+        message["container"] = {
+            "id": container_id, "expires_at": "2030-01-01T00:00:00Z",
+        }
+    events = [{"type": "message_start", "message": message}]
     for i, (kind, text) in enumerate(blocks):
         if kind == "text":
             start, delta = {"type": "text", "text": ""}, {"type": "text_delta", "text": text}
@@ -150,6 +152,65 @@ class StructuredTests(unittest.TestCase):
     def test_no_text_block_raises_runtime_error(self):
         with self.assertRaises(RuntimeError):
             self._call([("thinking", "")])
+
+
+class PauseTurnTests(unittest.TestCase):
+    """structured() resumes server-tool turns that stop with pause_turn."""
+
+    TOOLS = [{"type": "web_search_20260318", "name": "web_search"}]
+
+    def _run(self, responses):
+        """responses: list of (blocks, stop_reason, container_id) served in order."""
+        sent = []
+
+        def handler(request):
+            sent.append(json.loads(request.content))
+            blocks, stop_reason, container_id = responses[len(sent) - 1]
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_sse(_stream_events(blocks, stop_reason, container_id)),
+            )
+
+        client = anthropic.Anthropic(
+            api_key="sk-test",
+            default_headers={"anthropic-workspace-id": "wrkspc_test"},
+            http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+        )
+        with mock.patch.object(claude, "make_client", return_value=client):
+            try:
+                result = claude.structured(Answer, "sys", "usr", tools=self.TOOLS)
+            except RuntimeError as exc:
+                return exc, sent
+        return result, sent
+
+    def test_resumes_paused_turns_and_carries_container(self):
+        result, sent = self._run([
+            ([("text", "Searching.")], "pause_turn", "cont_1"),
+            ([("text", "Still searching.")], "pause_turn", None),
+            ([("text", '{"ok": true}')], "end_turn", None),
+        ])
+        self.assertEqual(result, Answer(ok=True))
+        self.assertEqual(len(sent), 3)
+        self.assertNotIn("container", sent[0])
+        # Resumes keep the container even when a later response omits it.
+        self.assertEqual(sent[1]["container"], "cont_1")
+        self.assertEqual(sent[2]["container"], "cont_1")
+        # Every paused response is appended unchanged; no "Continue" user turn.
+        roles = [m["role"] for m in sent[2]["messages"]]
+        self.assertEqual(roles, ["user", "assistant", "assistant"])
+        self.assertEqual(sent[1]["messages"][0], {"role": "user", "content": "usr"})
+        first = sent[1]["messages"][1]["content"]
+        self.assertEqual(first[0]["text"], "Searching.")
+        self.assertEqual(sent[2]["messages"][2]["content"][0]["text"], "Still searching.")
+        self.assertEqual(sent[2]["tools"], self.TOOLS)
+
+    def test_resume_is_capped(self):
+        paused = ([("text", "Searching.")], "pause_turn", None)
+        result, sent = self._run([paused] * 10)
+        self.assertIsInstance(result, RuntimeError)
+        self.assertIn("pause_turn", str(result))
+        self.assertEqual(len(sent), 1 + claude.MAX_PAUSE_CONTINUATIONS)
 
 
 if __name__ == "__main__":
