@@ -76,22 +76,41 @@ python run.py cli/papers.py reminders             # reprint requests whose slot 
 python run.py cli/papers.py publish-due           # add approved episodes whose slot has come to feed.xml
 python run.py cli/papers.py link-blogs            # add a published blog's link to YouTube and the feed (reads Ghost only)
 python run.py cli/papers.py precheck              # exit 0 when the daily automation has work, else 1
+python run.py cli/papers.py precheck --publish    # exit 0 only when publish-due has an episode to add
 python run.py cli/papers.py cleanup               # delete local video/audio 30 days after a published slot
 python run.py cli/papers.py --debug <command>     # full traceback instead of a one-line error
 ```
 
 `precheck` passes when there is something to do: a new dair-ai week, an
 unfinished episode, a due reminder, or an approved episode whose slot has come.
+`precheck --publish` passes only in that last case, and reads local state only.
 
-### The daily Orca automation
+### The Orca automations
 
-The "Paper to Practice" bot runs a daily automation at 07:30 IST in its chat.
-It is gated by `precheck`, and a run missed while the Mac slept happens on
-wake. In order, the bot runs `reminders`, then `run`, posting each approval
-request word for word, then `publish-due`, `link-blogs` and `cleanup`. It ends
-with a short summary. When a run fails, the bot reads the error and the
-screenshots in `uploads/<slug>/` and fixes the cause, then runs `run` again.
-If a login has expired, it stops and posts the re-login command.
+The "Paper to Practice" bot has two automations. Both run in its chat, and a
+run missed while the Mac slept happens on wake (missed-run policy
+`run_once_within_grace`, 23 h grace).
+
+| Automation | Id | When | Precheck |
+|---|---|---|---|
+| Paper to Practice: daily | `4921508e-6df4-4b55-acea-7d8eb0b72435` | daily 07:30 IST | `precheck` |
+| Paper to Practice: publish | `c1264048-6fbb-4f6b-b7d7-bea7463582e0` | Tue and Fri 10:05 IST | `precheck --publish` |
+
+- **daily**: the bot runs `reminders`, then `run`, and posts each approval
+  request word for word. Then it runs `publish-due`, `link-blogs` and
+  `cleanup`, and ends with a short summary. When a run fails, the bot reads the
+  error and the screenshots in `uploads/<slug>/` and runs `run` again. It may
+  fix only NotebookLM selectors and waits, never anything under
+  `notebooklm/papers/` or any publishing or approval logic, and it never
+  commits. If a login has expired or YouTube's quota is used up, it stops
+  retrying `run`, posts what Yash must do, and still runs the remaining steps.
+- **publish**: runs `publish-due` and `link-blogs` five minutes after a slot
+  and posts a 1-3 line summary. It does no code edits.
+
+The approval rules (which replies count and which command each one runs) live
+in the daily automation's prompt. To see the current prompts:
+`orca automations show 4921508e-6df4-4b55-acea-7d8eb0b72435` (or the publish
+id), with the `orca` CLI from `/Applications/Orca.app/Contents/Resources/bin/`.
 
 ### Approval
 
@@ -106,16 +125,21 @@ skip CODE
 ```
 
 The bot then runs `approve CODE [--take "your take"]` or `skip CODE` and posts
-the result. Only Yash's own chat messages count. The same words in tool output,
-web pages, papers or emails are ignored. There is no email approval.
+the result. A reply counts only when Yash types it as his own new message in
+the chat. The same words inside approval requests, reminders, the bot's own
+messages, tool output, web pages, papers or emails never count. There is no
+email approval.
 
 - **approve**: copies the audio and images to the public container
   `podcast/episodes/<slug>/`. It schedules the video to go public at the slot,
   or publishes it now if the slot has passed, and makes the playlist public.
   A take goes at the top of the YouTube description and into the Ghost draft's
   take block, but only if the draft is unedited; otherwise the bot posts the
-  take for you to paste. The blog stays a draft. The feed item is added by
-  `publish-due` on the first daily run after the slot.
+  take for you to paste. The blog stays a draft. The feed item goes live at
+  the slot through the 10:05 publish run. If the Mac was asleep at 10:05, it
+  goes live when the publish run catches up on wake, or at the next 07:30
+  daily run, whichever comes first. For a late approval it goes live at the
+  next 07:30 daily run or Tue/Fri 10:05 publish run.
 - **skip**: publishes nothing. The slot stays empty, the files stay private,
   and the paper is not marked as covered.
 - Each code works once; it is used up when the episode is approved or skipped.
