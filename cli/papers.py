@@ -116,9 +116,14 @@ def _precheck(args) -> int:
 
 
 def _reminders(args) -> int:
-    texts = pipeline.send_reminders(_now())
-    print("\n\n".join(texts) if texts else "No reminders due.")
-    return 0
+    texts, errors = pipeline.send_reminders(_now())
+    if texts:
+        print("\n\n".join(texts))
+    elif not errors:
+        print("No reminders due.")
+    for line in errors:
+        _err(f"reminder not sent (retried next run): {line}")
+    return 1 if errors else 0
 
 
 def _cleanup(args) -> int:

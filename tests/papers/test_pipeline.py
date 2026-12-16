@@ -1075,12 +1075,12 @@ class ReminderTests(unittest.TestCase):
             save_episode(awaiting_ep("fri", FRI_SLOT))
             self.assertEqual(pipeline.reminders_due(THU_0730 - timedelta(days=1)), [])  # 50.5 h ahead
             self.assertEqual([ep.slug for ep in pipeline.reminders_due(THU_0730)], ["fri"])  # 26.5 h
-            texts = pipeline.send_reminders(THU_0730)
-            self.assertEqual(len(texts), 1)
+            texts, errors = pipeline.send_reminders(THU_0730)
+            self.assertEqual((len(texts), errors), (1, []))
             self.assertIn("Reminder", texts[0])
             self.assertIn("approve CFRI", texts[0])
             self.assertIn("skip CFRI", texts[0])
-            self.assertEqual(pipeline.send_reminders(THU_0730), [])
+            self.assertEqual(pipeline.send_reminders(THU_0730), ([], []))
             self.assertEqual(pipeline.reminders_due(FRI_SLOT - timedelta(hours=2, minutes=30)), [])
 
     def test_a_missed_day_before_run_reminds_on_the_slot_day(self):
@@ -1115,8 +1115,34 @@ class ReminderTests(unittest.TestCase):
             stale = pipeline.reminders_due(THU_0730)
             save_episode(awaiting_ep("fri", FRI_SLOT, status="approved"))
             with mock.patch.object(pipeline, "reminders_due", return_value=stale):
-                self.assertEqual(pipeline.send_reminders(THU_0730), [])
+                self.assertEqual(pipeline.send_reminders(THU_0730), ([], []))
             self.assertEqual(load_episode("fri").status, "approved")
+
+    def test_one_failing_reminder_does_not_lose_the_others(self):
+        with Harness(self):
+            save_episode(awaiting_ep("aaa", FRI_SLOT))
+            save_episode(awaiting_ep("bbb", FRI_SLOT + timedelta(hours=1)))
+            save_episode(awaiting_ep("ccc", FRI_SLOT + timedelta(hours=2)))
+            real = pipeline.request_text
+
+            def flaky(ep):
+                if ep.slug == "bbb":
+                    raise RuntimeError("SAS link failed")
+                return real(ep)
+
+            with mock.patch.object(pipeline, "request_text", side_effect=flaky):
+                texts, errors = pipeline.send_reminders(THU_0730)
+            self.assertEqual(len(texts), 2)
+            self.assertIn("approve CAAA", texts[0])
+            self.assertIn("approve CCCC", texts[1])
+            self.assertEqual(len(errors), 1)
+            self.assertIn("bbb", errors[0])
+            self.assertIn("SAS link failed", errors[0])
+            marker = "reminder:"
+            self.assertTrue(any(m.startswith(marker) for m in load_episode("aaa").completed))
+            self.assertTrue(any(m.startswith(marker) for m in load_episode("ccc").completed))
+            self.assertFalse(any(m.startswith(marker) for m in load_episode("bbb").completed))
+            self.assertEqual([ep.slug for ep in pipeline.reminders_due(THU_0730)], ["bbb"])  # retried next run
 
     def test_reminding_needs_an_aware_now(self):
         with Harness(self):
@@ -1184,6 +1210,14 @@ class CliTests(unittest.TestCase):
             code, out = self.cli("reminders")
         self.assertEqual(code, 0)
         self.assertEqual(out.strip(), "No reminders due.")
+
+    def test_reminders_reports_a_failed_reminder_and_still_prints_the_rest(self):
+        with mock.patch.object(pipeline, "send_reminders",
+                               return_value=(["Reminder: one"], ["2026-12-18-x: RuntimeError: boom"])):
+            code, out = self.cli("reminders")
+        self.assertEqual(code, 1)
+        self.assertIn("Reminder: one", out)
+        self.assertIn("2026-12-18-x: RuntimeError: boom", self.err)
 
     def test_status_lists_slug_slot_and_status_without_codes(self):
         with Harness(self):

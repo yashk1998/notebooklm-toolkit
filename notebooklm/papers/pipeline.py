@@ -977,23 +977,34 @@ def reminders_due(now: datetime) -> list[EpisodeState]:
     ]
 
 
-def send_reminders(now: datetime) -> list[str]:
-    """The approval request again for each episode ``reminders_due`` names; marks each reminded.
+def send_reminders(now: datetime) -> tuple[list[str], list[str]]:
+    """The approval request again for each episode ``reminders_due`` names. Returns ``(texts, errors)``.
 
-    Changes nothing but the reminder marker: no status, no code, no saved request file.
+    Every text is built first; an episode is marked reminded only once its text exists, so one
+    failing request (say, its audio link) loses no other reminder and is retried on the next run.
+    ``errors`` has one ``"<slug>: <error>"`` line per failure. Changes nothing but the reminder
+    marker: no status, no code, no saved request file.
     """
-    texts = []
+    built: list[tuple[EpisodeState, str]] = []
+    errors: list[str] = []
     for ep in reminders_due(now):
-        hours = round((_slot(ep) - now).total_seconds() / 3600)
-        text = (f"Reminder: still waiting for your reply, about {hours} h before the slot.\n\n"
-                + request_text(ep))
+        try:
+            hours = round((_slot(ep) - now).total_seconds() / 3600)
+            text = (f"Reminder: still waiting for your reply, about {hours} h before the slot.\n\n"
+                    + request_text(ep))
+        except Exception as exc:
+            errors.append(f"{ep.slug}: {type(exc).__name__}: {_short(exc)}")
+            continue
+        built.append((ep, text))
+    texts = []
+    for ep, text in built:
         ep.completed.append(_reminder_marker(ep))
         try:
             _save(ep)  # quietly: the printed texts are posted to the chat verbatim
         except EpisodeMovedOn:
             continue  # approved or skipped meanwhile: no reminder
         texts.append(text)
-    return texts
+    return texts, errors
 
 
 def _finish(ep: EpisodeState, headless: bool) -> None:
