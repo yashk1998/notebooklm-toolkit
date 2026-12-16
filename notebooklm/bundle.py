@@ -6,6 +6,7 @@ blog_draft.md and metadata.json. cli/upload.py uploads from it.
 """
 
 import json
+import os
 import re
 import shutil
 from datetime import datetime
@@ -21,6 +22,21 @@ def slugify(text: str, max_len: int = 60) -> str:
     text = re.sub(r"[^a-z0-9\s-]+", "", text)
     text = re.sub(r"[\s_-]+", "-", text).strip("-")
     return text[:max_len] or "untitled"
+
+
+def clean_description(text: str) -> str:
+    """Never publish template placeholders: fill {NEWSLETTER_LINK} from
+    NEWSLETTER_URL in .env, or drop the line that carries it."""
+    url = os.environ.get("NEWSLETTER_URL", "").strip()
+    lines = []
+    for line in text.splitlines():
+        if "{NEWSLETTER_LINK}" in line:
+            if not url:
+                continue
+            line = line.replace("{NEWSLETTER_LINK}", url)
+        lines.append(line)
+    cleaned = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def write_bundle(bundle_dir: Path, metadata: dict, video: Path | None, audio: Path | None, topic: str, notebook_url: str) -> None:
@@ -40,7 +56,7 @@ def write_bundle(bundle_dir: Path, metadata: dict, video: Path | None, audio: Pa
         print(f"  Wrote raw metadata fallback to {bundle_dir / 'metadata_raw.txt'}")
     else:
         (bundle_dir / "title.txt").write_text(metadata.get("title", "").strip() + "\n")
-        (bundle_dir / "description.md").write_text(metadata.get("description", "").strip() + "\n")
+        (bundle_dir / "description.md").write_text(clean_description(metadata.get("description", "")) + "\n")
         tags = metadata.get("tags") or []
         (bundle_dir / "tags.txt").write_text(", ".join(tags) + "\n")
         chapters = metadata.get("chapters") or []
