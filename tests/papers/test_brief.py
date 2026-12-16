@@ -109,22 +109,41 @@ class ExtractMaterialTests(unittest.TestCase):
 
     def test_optional_missing_answer_is_skipped_and_reported(self):
         n = len(EXTRACTION_QUESTIONS)
-        replies = [None] + ["z" * 1000] * (n - 1)
-        with mock.patch.object(brief, "ask_notebooklm", side_effect=replies), \
+        first = EXTRACTION_QUESTIONS[0]
+
+        def reply(question, *args, **kwargs):
+            return None if question == first else "z" * 1000
+
+        with mock.patch.object(brief, "ask_notebooklm", side_effect=reply) as m, \
                 mock.patch("builtins.print") as out:
             material = brief.extract_material(NB)
         self.assertGreaterEqual(len(material), 2000)
         printed = " ".join(str(c.args[0]) for c in out.call_args_list)
         self.assertIn("question 1 ", printed)
+        self.assertEqual(m.call_count, n + brief.EXTRACTION_ATTEMPTS - 1)
+
+    def test_a_question_that_returns_nothing_is_asked_once_more(self):
+        # Live 2026-12-16: a notebook page load timed out and a required answer came back empty.
+        n = len(EXTRACTION_QUESTIONS)
+        replies = ["z" * 1000] * n
+        replies.insert(3, None)  # the misconceptions question fails once, then answers
+        with mock.patch.object(brief, "ask_notebooklm", side_effect=replies) as m, \
+                mock.patch("builtins.print"):
+            material = brief.extract_material(NB)
+        self.assertEqual(m.call_count, n + 1)
+        self.assertEqual(m.call_args_list[3].args[0], m.call_args_list[4].args[0])
+        self.assertIn("--- Answer 4 ---", material)
 
     def test_required_question_missing_raises_even_if_total_is_long(self):
-        n = len(EXTRACTION_QUESTIONS)
         for idx in brief.REQUIRED_QUESTIONS:
             for empty in (None, "   " + FOLLOW_UP_REMINDER):
                 with self.subTest(question=idx + 1, empty=empty):
-                    replies = ["z" * 3000 + FOLLOW_UP_REMINDER] * n
-                    replies[idx] = empty
-                    with mock.patch.object(brief, "ask_notebooklm", side_effect=replies), \
+                    target = EXTRACTION_QUESTIONS[idx]
+
+                    def reply(question, *args, empty=empty, target=target, **kwargs):
+                        return empty if question == target else "z" * 3000 + FOLLOW_UP_REMINDER
+
+                    with mock.patch.object(brief, "ask_notebooklm", side_effect=reply), \
                             mock.patch("builtins.print") as out:
                         with self.assertRaises(ValueError) as ctx:
                             brief.extract_material(NB)

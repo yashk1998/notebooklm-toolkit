@@ -69,6 +69,9 @@ EXTRACTION_QUESTIONS = [
 # Questions whose answer is mandatory (0-based index): misconceptions/limitations
 # carry required coverage, the source list carries link safety.
 REQUIRED_QUESTIONS = (3, 5)
+# A question that returns nothing (live 2026-12-16: notebook page loads timing out)
+# is asked once more before it counts as missing.
+EXTRACTION_ATTEMPTS = 2
 
 
 def _clean_answer(answer: str) -> str:
@@ -81,14 +84,22 @@ def _clean_answer(answer: str) -> str:
 def extract_material(notebook_url: str, headless: bool = True) -> str:
     """Ask the notebook every extraction question, one browser session each.
 
+    A question that returns nothing is asked again, up to ``EXTRACTION_ATTEMPTS`` times.
     Returns the answers concatenated. Raises ``ValueError`` if the total is under
     ``MIN_MATERIAL_CHARS`` so a fragment is never used as research material.
     """
     parts: list[str] = []
     failed: list[int] = []
     for i, question in enumerate(EXTRACTION_QUESTIONS, 1):
-        answer = ask_notebooklm(question, notebook_url, headless=headless)
-        text = _clean_answer(answer) if answer else ""
+        text = ""
+        for attempt in range(1, EXTRACTION_ATTEMPTS + 1):
+            answer = ask_notebooklm(question, notebook_url, headless=headless)
+            text = _clean_answer(answer) if answer else ""
+            if text:
+                break
+            if attempt < EXTRACTION_ATTEMPTS:
+                print(f"  Extraction question {i} of {len(EXTRACTION_QUESTIONS)} "
+                      "returned nothing; asking it once more.")
         if not text:
             failed.append(i)
             print(f"  Extraction question {i} of {len(EXTRACTION_QUESTIONS)} "
