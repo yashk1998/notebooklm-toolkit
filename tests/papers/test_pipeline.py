@@ -107,7 +107,8 @@ class FakeGhost:
         self.h = harness
 
     def upload_image(self, path, ref=None):
-        return self.h.call("upload_image", lambda: "https://blog.example.com/content/images/header.jpg",
+        name = Path(path).stem
+        return self.h.call("upload_image", lambda: f"https://blog.example.com/content/images/{name}.jpg",
                            path=path)
 
     def create_draft(self, title, html, feature_image, tags, excerpt):
@@ -286,7 +287,7 @@ CREATIONS = {
     "upload": 8,  # 4 fixed blobs per episode
     "upload_private": 2,
     "add_to_playlist": 2,
-    "upload_image": 2,
+    "upload_image": 4,  # blog header (feature image) and the full infographic
     "create_draft": 2,
     "extract_material": 2,  # not a creation, but six slow browser questions: never asked twice
 }
@@ -296,7 +297,7 @@ CRASH_POINTS = (
     "write_brief", "trigger_video_overview", "trigger_audio_overview", "trigger_infographic",
     "wait_for_overviews", "download_all_media", "download_infographic", "render_thumbnail",
     "render_episode_art", "render_blog_header", "to_podcast_mp3", "upload", "upload_private",
-    "set_thumbnail", "ensure_playlist", "add_to_playlist", "upload_image", "create_draft",
+    "set_thumbnail", "ensure_playlist", "add_to_playlist", "upload_image", "upload_image#2", "create_draft",
     "new_unique_code", "staging_link",
     # crashes part-way through a step that creates several things
     "add_source_urls#2", "upload#2", "upload#4", "trigger_infographic#2", "browser_page#2",
@@ -438,6 +439,7 @@ class RunWeekTests(unittest.TestCase):
                 html.index("<iframe"),
                 html.index("https://www.youtube.com/embed/vid1"),
                 html.index("<audio controls"),
+                html.index('<img src="https://blog.example.com/content/images/infographic.jpg"'),
                 html.index(BLOG_HTML),
                 html.index(DISCLOSURE),
                 html.index(CREDIT_LINE),
@@ -448,8 +450,13 @@ class RunWeekTests(unittest.TestCase):
             self.assertIn(f"paper-to-practice-{SLUG1}", draft["tags"])
             self.assertIn("Paper to Practice", draft["tags"])
             self.assertLessEqual(len(draft["excerpt"]), 300)
-            self.assertEqual(draft["feature_image"], "https://blog.example.com/content/images/header.jpg")
-            self.assertEqual(Path(h.args["upload_image"][0]["path"]).name, "blog-header.jpg")
+            self.assertIn('alt="Infographic: Synthetic Alpha Routing"', html)
+            self.assertEqual(draft["feature_image"], "https://blog.example.com/content/images/blog-header.jpg")
+            uploaded = sorted(Path(kw["path"]).name for kw in h.args["upload_image"][:2])
+            self.assertEqual(uploaded, ["blog-header.jpg", "infographic.png"])
+            ep = load_episode(SLUG1)
+            self.assertEqual(ep.ghost_feature_image, "https://blog.example.com/content/images/blog-header.jpg")
+            self.assertEqual(ep.ghost_infographic_url, "https://blog.example.com/content/images/infographic.jpg")
 
     def test_description_links_the_playlist_or_spotify(self):
         with Harness(self) as h:

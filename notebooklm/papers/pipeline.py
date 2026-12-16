@@ -599,7 +599,8 @@ def excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
 
 
 def blog_body(ep: EpisodeState, b: Brief) -> str:
-    """Draft HTML: take placeholder, video, audio player, the brief's blog, disclosure and credit.
+    """Draft HTML: take placeholder, video, audio player, full infographic, the brief's blog,
+    disclosure and credit.
 
     The audio player points at the final public URL, which only resolves after approval;
     the private video likewise shows only once it is public.
@@ -614,8 +615,13 @@ def blog_body(ep: EpisodeState, b: Brief) -> str:
         'picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" '
         "allowfullscreen></iframe></figure>",
         f'<p><audio controls preload="none" src="{html.escape(audio, quote=True)}"></audio></p>',
-        b.blog_html,
     ]
+    if ep.ghost_infographic_url:
+        parts.append(
+            f'<figure><img src="{html.escape(ep.ghost_infographic_url, quote=True)}" '
+            f'alt="{html.escape("Infographic: " + ep.paper_title, quote=True)}"></figure>'
+        )
+    parts.append(b.blog_html)
     if DISCLOSURE not in b.blog_html:
         parts.append(f"<p><em>{html.escape(DISCLOSURE, quote=False)}</em></p>")
     if CREDIT_LINE not in b.blog_html:
@@ -623,14 +629,14 @@ def blog_body(ep: EpisodeState, b: Brief) -> str:
     return "\n".join(parts)
 
 
-def _feature_image(client, d: Path) -> str:
-    """Upload blog-header.jpg to Ghost once; the URL is kept next to the episode files."""
-    record = d / "ghost-feature-image.txt"
-    if record.is_file() and record.read_text(encoding="utf-8").strip():
-        return record.read_text(encoding="utf-8").strip()
-    url = client.upload_image(d / "blog-header.jpg")
-    _write_text(record, url)
-    return url
+def _ghost_images(client, ep: EpisodeState, d: Path) -> None:
+    """Upload the feature image (blog-header.jpg) and the full infographic to Ghost, once each."""
+    if not ep.ghost_feature_image:
+        ep.ghost_feature_image = client.upload_image(d / "blog-header.jpg")
+        state.save_episode(ep)
+    if not ep.ghost_infographic_url:
+        ep.ghost_infographic_url = client.upload_image(d / "infographic.png")
+        state.save_episode(ep)
 
 
 def _move_slot_if_passed(ep: EpisodeState) -> None:
@@ -685,12 +691,12 @@ def _stage(ep: EpisodeState) -> None:
 
     if not ep.ghost_post_id:
         client = _ghost_client()
-        feature = _feature_image(client, d)
+        _ghost_images(client, ep, d)
         summary = b.yt_description.split("\n\n", 1)[0]
         ep.ghost_post_id, ep.ghost_updated_at = client.create_draft(
             b.blog_title,
             blog_body(ep, b),
-            feature,
+            ep.ghost_feature_image,
             [SERIES_TAG, f"{TAG_PREFIX}{ep.slug}"],
             excerpt(summary) or excerpt(ep.paper_title),
         )

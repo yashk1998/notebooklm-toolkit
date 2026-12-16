@@ -36,6 +36,8 @@ class EpisodeState:
     playlist_item_id: str | None = None
     ghost_post_id: str | None = None
     ghost_updated_at: str | None = None
+    ghost_feature_image: str | None = None
+    ghost_infographic_url: str | None = None
     staged_blobs: dict[str, str] = field(default_factory=dict)
     public_blobs: dict[str, str] = field(default_factory=dict)
     approval_code: str | None = None
