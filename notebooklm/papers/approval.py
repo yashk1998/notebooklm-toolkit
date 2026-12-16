@@ -47,6 +47,14 @@ _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
+class ApprovalIncomplete(RuntimeError):
+    """An approve stopped after it started its side effects.
+
+    The message is one line: what failed, what is already done, and that sending the same
+    ``approve <CODE>`` again finishes it.
+    """
+
+
 def new_code() -> str:
     """A fresh single-use approval code (6 characters, no 0/O/1/I)."""
     return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
@@ -128,14 +136,23 @@ def request_text(ep: state.EpisodeState) -> str:
         f"Slot: {_slot_text(_slot(ep))}",
         f"Code: {code}",
         "",
-        "Reply in this chat with one of:",
-        f"  approve {code}",
-        f"  approve {code}: your take",
-        f"  skip {code}",
-        "",
-        "Nothing is published until you approve; silence never publishes. "
-        "Publish the blog only after approving (the draft's video and audio stay broken until then).",
     ]
+    progress = _progress_text(ep)
+    if progress:
+        lines += [
+            f"An earlier approval was only part done: {progress}.",
+            f"Reply approve {code} again to finish (skip is no longer possible).",
+        ]
+    else:
+        lines += [
+            "Reply in this chat with one of:",
+            f"  approve {code}",
+            f"  approve {code}: your take",
+            f"  skip {code}",
+            "",
+            "Nothing is published until you approve; silence never publishes. "
+            "Publish the blog only after approving (the draft's video and audio stay broken until then).",
+        ]
     return "\n".join(lines)
 
 
@@ -243,8 +260,9 @@ def approve(code: str, take: str | None, now: datetime) -> str:
     """Approve the staged episode that ``code`` belongs to and publish it. Returns the confirmation.
 
     Refusals (wrong or used code, unusable episode) are returned as text starting with ``REFUSED``
-    and change nothing. A failing step raises after saving what completed; re-running with the
-    same code resumes.
+    and change nothing. A failing step raises ``ApprovalIncomplete`` after saving what completed;
+    its message names the completed steps, and re-running with the same code resumes. A Ghost
+    failure while filling the take does not fail the approval (the take is in the confirmation).
     """
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("approve needs a timezone-aware 'now'")
@@ -261,50 +279,78 @@ def approve(code: str, take: str | None, now: datetime) -> str:
         if isinstance(checked, str):
             return checked
         slot, names, description, current_description, ghost_client = checked
+        try:
+            publish_now, scheduled, ghost_filled, ghost_error = _apply(
+                ep, take, now, slot, names, description, current_description, ghost_client)
+        except Exception as exc:
+            raise ApprovalIncomplete(_incomplete_text(ep, exc)) from exc
+    return _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled, ghost_error)
 
-        # 1. public files (idempotent; skipped when an earlier run already completed them). The
-        # intent is saved first and each file is saved the moment it is public, so a copy that
-        # fails part way still leaves a true record for ``skip`` and the next run.
-        if not all(n in ep.public_blobs for n in names):
-            _mark(ep, MARK_PROMOTING)
 
-            def record(name: str, url: str) -> None:
-                ep.public_blobs[name] = url
-                state.save_episode(ep)
+def _one_line(exc: BaseException) -> str:
+    first = (str(exc).strip().splitlines() or [""])[0]
+    return f"{type(exc).__name__}: {first}" if first else type(exc).__name__
 
-            try:
-                ep.public_blobs.update(storage.promote(ep.slug, names, on_copied=record))
-            except storage.NothingPromoted:
-                if not ep.public_blobs:  # storage is sure nothing is public: skip stays possible
-                    _unmark(ep, MARK_PROMOTING)
-                raise
-            _mark(ep, MARK_PROMOTED)
 
-        # 2. YouTube: description, schedule, playlist. ``ep.take`` is the take now at the top of
-        # the description, so it is saved only once the description holds it.
-        if description is not None:
-            if description != current_description:
-                yt.update_description(ep.video_id, description)
-            ep.take = take
-            _mark(ep, MARK_DESCRIPTION)
-        publish_now = slot <= now
-        _mark(ep, MARK_SCHEDULING)
-        scheduled = yt.schedule_publish(ep.video_id, now if publish_now else slot)
-        _mark(ep, MARK_SCHEDULED)
-        yt.set_playlist_privacy(yt.ensure_playlist(), "public")
-        _mark(ep, MARK_PLAYLIST)
+def _incomplete_text(ep: state.EpisodeState, exc: Exception) -> str:
+    why = _one_line(exc)
+    progress = _progress_text(ep)
+    if progress:
+        return (f"approval of {ep.paper_title} stopped part way ({why}). Already done: {progress}. "
+                f"Fix the cause, then send approve {ep.approval_code} again to finish.")
+    return (f"approval of {ep.paper_title} stopped ({why}). Nothing was made public. "
+            f"Fix the cause, then send approve {ep.approval_code} again (or skip {ep.approval_code}).")
 
-        # 3. Ghost take (guarded: only an untouched draft is written)
-        ghost_filled = None
-        if take and ghost_client is not None:
+
+def _apply(ep, take, now, slot, names, description, current_description, ghost_client):
+    """approve's side effects, in their safe re-run order. Returns what the confirmation needs."""
+    # 1. public files (idempotent; skipped when an earlier run already completed them). The
+    # intent is saved first and each file is saved the moment it is public, so a copy that
+    # fails part way still leaves a true record for ``skip`` and the next run.
+    if not all(n in ep.public_blobs for n in names):
+        _mark(ep, MARK_PROMOTING)
+
+        def record(name: str, url: str) -> None:
+            ep.public_blobs[name] = url
+            state.save_episode(ep)
+
+        try:
+            ep.public_blobs.update(storage.promote(ep.slug, names, on_copied=record))
+        except storage.NothingPromoted:
+            if not ep.public_blobs:  # storage is sure nothing is public: skip stays possible
+                _unmark(ep, MARK_PROMOTING)
+            raise
+        _mark(ep, MARK_PROMOTED)
+
+    # 2. YouTube: description, schedule, playlist. ``ep.take`` is the take now at the top of
+    # the description, so it is saved only once the description holds it.
+    if description is not None:
+        if description != current_description:
+            yt.update_description(ep.video_id, description)
+        ep.take = take
+        _mark(ep, MARK_DESCRIPTION)
+    publish_now = slot <= now
+    _mark(ep, MARK_SCHEDULING)
+    scheduled = yt.schedule_publish(ep.video_id, now if publish_now else slot)
+    _mark(ep, MARK_SCHEDULED)
+    yt.set_playlist_privacy(yt.ensure_playlist(), "public")
+    _mark(ep, MARK_PLAYLIST)
+
+    # 3. Ghost take (guarded: only an untouched draft is written). A Ghost failure never
+    # blocks the approval: the take goes into the confirmation for Yash to paste.
+    ghost_filled = ghost_error = None
+    if take and ghost_client is not None:
+        try:
             ghost_filled = ghost_client.fill_take_if_unchanged(ep.ghost_post_id, ep.ghost_updated_at, take)
+        except Exception as exc:
+            ghost_error = _one_line(exc)
 
-        ep.status = "approved"
-        state.save_episode(ep)
-    return _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled)
+    ep.status = "approved"
+    state.save_episode(ep)
+    return publish_now, scheduled, ghost_filled, ghost_error
 
 
-def _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled) -> str:
+def _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled, ghost_error=None) -> str:
     lines = [f"Approved: {ep.paper_title}", ""]
     if not scheduled:
         lines.append("Video: YouTube did not accept the schedule. Open YouTube Studio and press Publish "
@@ -327,7 +373,12 @@ def _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled) -> str:
     elif ghost_filled:
         lines.append("Take: added to the YouTube description and the Ghost draft.")
     else:
-        why = "the draft was edited since it was created" if ep.ghost_post_id else "there is no Ghost draft"
+        if ghost_error:
+            why = f"Ghost failed: {ghost_error}"
+        elif ep.ghost_post_id:
+            why = "the draft was edited since it was created"
+        else:
+            why = "there is no Ghost draft"
         lines += [f"Take: added to the YouTube description. Not written to Ghost ({why}); "
                   "paste it into the draft yourself:", "", take]
     return "\n".join(lines)
@@ -362,6 +413,11 @@ def _progress_text(ep: state.EpisodeState) -> str | None:
     if MARK_PLAYLIST in ep.completed:
         done.append('the "Paper to Practice" playlist is already public')
     return "; ".join(done) or None
+
+
+def part_done(ep: state.EpisodeState) -> bool:
+    """True when an approve started on ``ep`` but did not finish (any ``approve:*`` marker)."""
+    return ep.status == "staged" and any(m.startswith(APPROVE_PREFIX) for m in ep.completed)
 
 
 def skip(code: str) -> str:

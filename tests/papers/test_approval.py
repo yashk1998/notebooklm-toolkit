@@ -199,6 +199,21 @@ class RequestTextTests(ApprovalBase):
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
 
 
+class PartDoneRequestTests(ApprovalBase):
+    def test_request_after_a_part_done_approve_does_not_say_nothing_is_published(self):
+        self.save(completed=[approval.MARK_PROMOTING, approval.MARK_PROMOTED],
+                  public_blobs={"audio.mp3": "https://pub.example/a"})
+        text = approval.request_text(load_episode("2026-12-22-some-paper"))
+        self.assertNotIn("Nothing is published", text)
+        self.assertIn("only part done", text)
+        self.assertIn("audio.mp3 is already in the public podcast container", text)
+        self.assertIn(f"approve {CODE} again to finish", text)
+
+    def test_clean_request_still_says_nothing_is_published(self):
+        self.save()
+        self.assertIn("Nothing is published", approval.request_text(load_episode("2026-12-22-some-paper")))
+
+
 class RefusalTests(ApprovalBase):
     def assertRefused(self, out, needle):
         self.assertTrue(out.startswith(approval.REFUSED), out)
@@ -447,17 +462,38 @@ class PartialFailureTests(ApprovalBase):
         self.assertEqual(len(self.ghost.calls), 1)
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "approved")
 
-    def test_ghost_failure_keeps_code_usable(self):
+    def test_ghost_failure_does_not_block_the_approval(self):
         self.ghost.error = GhostError("down")
         self.save()
-        with self.assertRaises(GhostError):
-            approval.approve(CODE, "Worth a read.", BEFORE)
-        self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
-        self.ghost.error = None
         out = approval.approve(CODE, "Worth a read.", BEFORE)
         self.assertFalse(out.startswith(approval.REFUSED), out)
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "approved")
+        self.assertIn("Not written to Ghost", out)
+        self.assertIn("GhostError: down", out)
+        self.assertIn("paste it into the draft yourself", out)
+        self.assertTrue(out.rstrip().endswith("Worth a read."), out)
         self.assertEqual(self.desc.count("Worth a read."), 1)
+
+    def test_failure_after_a_side_effect_names_what_is_done_and_how_to_finish(self):
+        self.fail["schedule_publish"] = RuntimeError("quota exceeded\nmore detail")
+        self.save()
+        with self.assertRaises(approval.ApprovalIncomplete) as caught:
+            approval.approve(CODE, "t", BEFORE)
+        msg = str(caught.exception)
+        self.assertEqual(len(msg.splitlines()), 1, msg)  # the CLI shows one line
+        self.assertIn("RuntimeError: quota exceeded", msg)
+        self.assertIn("already in the public podcast container", msg)
+        self.assertIn("may already be scheduled or public", msg)
+        self.assertIn(f"send approve {CODE} again to finish", msg)
+
+    def test_failure_with_nothing_public_says_so(self):
+        self.fail["promote"] = approval.storage.NothingPromoted("staged file not found")
+        self.save()
+        with self.assertRaises(approval.ApprovalIncomplete) as caught:
+            approval.approve(CODE, None, BEFORE)
+        msg = str(caught.exception)
+        self.assertIn("Nothing was made public", msg)
+        self.assertIn(f"approve {CODE}", msg)
 
     def test_resume_with_a_different_take_leaves_exactly_the_new_one(self):
         self.fail["schedule_publish"] = RuntimeError("quota")
@@ -569,15 +605,12 @@ class SkipTests(ApprovalBase):
                 self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
                 self.assertEqual(self.log, [])
 
-    def test_skip_after_ghost_failure_is_refused_then_approve_finishes(self):
+    def test_skip_after_a_ghost_failure_is_refused_because_the_approval_finished(self):
         self.ghost.error = GhostError("down")
         self.save()
-        with self.assertRaises(GhostError):
-            approval.approve(CODE, "t", BEFORE)
-        self.assertTrue(approval.skip(CODE).startswith(approval.REFUSED))
-        self.ghost.error = None
-        approval.approve(CODE, "t", BEFORE)
+        approval.approve(CODE, "t", BEFORE)  # Ghost failing does not stop the approval
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "approved")
+        self.assertIn("already approved/skipped", approval.skip(CODE))
 
     def test_skip_is_still_allowed_when_approve_failed_before_anything_public(self):
         self.fail["promote"] = approval.storage.NothingPromoted("staged file not found")

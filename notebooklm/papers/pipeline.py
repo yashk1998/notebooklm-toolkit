@@ -990,8 +990,12 @@ def send_reminders(now: datetime) -> tuple[list[str], list[str]]:
     for ep in reminders_due(now):
         try:
             hours = round((_slot(ep) - now).total_seconds() / 3600)
-            text = (f"Reminder: still waiting for your reply, about {hours} h before the slot.\n\n"
-                    + request_text(ep))
+            if approval.part_done(ep):
+                head = (f"Reminder: your approval of {ep.paper_title} is only part done, about {hours} h "
+                        f"before the slot; send approve {ep.approval_code} again to finish.")
+            else:
+                head = f"Reminder: still waiting for your reply, about {hours} h before the slot."
+            text = f"{head}\n\n" + request_text(ep)
         except Exception as exc:
             errors.append(f"{ep.slug}: {type(exc).__name__}: {_short(exc)}")
             continue

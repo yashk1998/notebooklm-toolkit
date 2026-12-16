@@ -1144,6 +1144,19 @@ class ReminderTests(unittest.TestCase):
             self.assertFalse(any(m.startswith(marker) for m in load_episode("bbb").completed))
             self.assertEqual([ep.slug for ep in pipeline.reminders_due(THU_0730)], ["bbb"])  # retried next run
 
+    def test_a_part_done_approval_gets_a_finish_reminder_not_nothing_is_published(self):
+        with Harness(self):
+            save_episode(awaiting_ep("fri", FRI_SLOT, completed=list(pipeline.STEPS) + [
+                approval.MARK_PROMOTING, approval.MARK_PROMOTED],
+                public_blobs={"audio.mp3": "https://pub.example/a"}))
+            texts, errors = pipeline.send_reminders(THU_0730)
+        self.assertEqual((len(texts), errors), (1, []))
+        self.assertTrue(texts[0].startswith("Reminder: your approval of"), texts[0])
+        self.assertIn("only part done", texts[0])
+        self.assertIn("send approve CFRI again to finish", texts[0])
+        self.assertNotIn("Nothing is published", texts[0])
+        self.assertNotIn("still waiting for your reply", texts[0])
+
     def test_reminding_needs_an_aware_now(self):
         with Harness(self):
             with self.assertRaises(ValueError):
@@ -1265,6 +1278,14 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.cli("skip", "ABC")[0], 1)
         with mock.patch.object(pipeline.approval, "skip", return_value="Skipped: x"):
             self.assertEqual(self.cli("skip", "ABC")[0], 0)
+
+    def test_approve_part_done_prints_the_recovery_hint_and_exits_1(self):
+        hint = ("approval of X stopped part way (RuntimeError: quota). Already done: audio.mp3 is already "
+                "in the public podcast container. Fix the cause, then send approve ABC again to finish.")
+        with mock.patch.object(pipeline.approval, "approve", side_effect=approval.ApprovalIncomplete(hint)):
+            code, out = self.cli("approve", "ABC")
+        self.assertEqual(code, 1)
+        self.assertIn(hint, out)
 
     def test_request_reprints_the_approval_text(self):
         with Harness(self):

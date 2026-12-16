@@ -93,7 +93,11 @@ def _answer(text: str) -> int:
 
 
 def _approve(args) -> int:
-    return _answer(pipeline.approval.approve(args.code, args.take, _now()))
+    try:
+        return _answer(pipeline.approval.approve(args.code, args.take, _now()))
+    except approval.ApprovalIncomplete as error:
+        print(f"Approval not finished: {error}")  # stdout, like a refusal: the bot relays it
+        return 1
 
 
 def _skip(args) -> int:
