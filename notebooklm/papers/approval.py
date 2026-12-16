@@ -17,6 +17,7 @@ import hmac
 import os
 import re
 import secrets
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -31,6 +32,12 @@ CODE_LENGTH = 6
 REQUIRED_FILES = ("audio.mp3", "episode-art.jpg")
 PROMOTE_FILES = ("audio.mp3", "episode-art.jpg", "infographic.png", "blog-header.jpg")
 _USED_STATUSES = ("approved", "skipped", "published")
+# Progress markers in ``ep.completed``: each is recorded as soon as that approve step succeeds, so
+# ``skip`` can tell a clean staged episode from one a failed approve already made (partly) public.
+MARK_PROMOTED = "approve:promoted"
+MARK_DESCRIPTION = "approve:description"
+MARK_SCHEDULED = "approve:scheduled"
+MARK_PLAYLIST = "approve:playlist"
 _WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -38,6 +45,20 @@ _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
 def new_code() -> str:
     """A fresh single-use approval code (6 characters, no 0/O/1/I)."""
     return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+
+
+def new_unique_code(existing: Iterable[str | None] | None = None) -> str:
+    """A fresh code that matches none of ``existing`` (default: every saved episode's code).
+
+    Mint codes with this, not ``new_code``, so one reply can never name two episodes.
+    """
+    if existing is None:
+        existing = (ep.approval_code for ep in state.all_episodes())
+    taken = {_normalize(c) for c in existing if c}
+    while True:
+        code = new_code()
+        if code not in taken:
+            return code
 
 
 def _normalize(code) -> str:
@@ -92,7 +113,7 @@ def request_text(ep: state.EpisodeState) -> str:
     if ep.video_id:
         lines.append(f"Private video: https://www.youtube.com/watch?v={ep.video_id}")
     if "audio.mp3" in ep.staged_blobs:
-        lines.append(f"Audio (private link, valid for 4 days): {storage.staging_link(f'{ep.slug}/audio.mp3')}")
+        lines.append(f"Audio (private link, valid for 167 hours, just under 7 days): {storage.staging_link(f'{ep.slug}/audio.mp3', hours=storage.MAX_SAS_HOURS)}")
     ghost_url = (os.getenv("GHOST_URL") or "").rstrip("/")
     if ep.ghost_post_id and ghost_url:
         lines.append(f"Blog draft: {ghost_url}/ghost/#/editor/post/{ep.ghost_post_id}")
@@ -117,15 +138,34 @@ def _refuse(message: str) -> str:
     return f"{REFUSED}{message}"
 
 
-def _find(code: str) -> state.EpisodeState | None:
+def _find(code: str) -> list[state.EpisodeState]:
+    """Every episode whose approval code matches (normally zero or one)."""
     wanted = _normalize(code)
     if not wanted:
-        return None
+        return []
+    found = []
     for ep in state.all_episodes():
         have = _normalize(ep.approval_code)
         if have and hmac.compare_digest(have.encode(), wanted.encode()):
-            return ep
-    return None
+            found.append(ep)
+    return found
+
+
+def _lookup(code: str) -> state.EpisodeState | str:
+    """The one episode for ``code``, or a refusal text (no match, or an ambiguous code)."""
+    found = _find(code)
+    if not found:
+        return _refuse("No staged episode with that code. Nothing was changed.")
+    if len(found) > 1:
+        return _refuse("that code matches more than one episode, so nothing was changed. "
+                       "Mint fresh codes with new_unique_code and ask again.")
+    return found[0]
+
+
+def _mark(ep: state.EpisodeState, marker: str) -> None:
+    if marker not in ep.completed:
+        ep.completed.append(marker)
+    state.save_episode(ep)
 
 
 def _status_refusal(ep: state.EpisodeState) -> str | None:
@@ -142,10 +182,22 @@ def _youtube_text(take: str) -> str:
     return take.replace("<", "‹").replace(">", "›")
 
 
+def _without_take(description: str, previous_take: str | None) -> str:
+    """``description`` minus ``previous_take`` at its top (exact take, then a blank line, or all of it)."""
+    if not previous_take:
+        return description
+    prev = _youtube_text(previous_take)
+    if description == prev:
+        return ""
+    if description.startswith(prev + "\n\n"):
+        return description[len(prev) + 2:]
+    return description
+
+
 def _validate(ep: state.EpisodeState, take: str | None, now: datetime):
     """Everything approval needs, checked before any side effect.
 
-    Returns ``(slot, names, new_description_or_None, ghost_client_or_None)`` or a refusal text.
+    Returns ``(slot, names, new_description_or_None, current_description, ghost_client_or_None)`` or a refusal text.
     """
     if not ep.video_id:
         return _refuse(f"{ep.paper_title} has no YouTube video id; stage it again. Nothing was changed.")
@@ -161,18 +213,19 @@ def _validate(ep: state.EpisodeState, take: str | None, now: datetime):
         return _refuse(f"{ep.paper_title} has an unusable slot ({exc}). Nothing was changed.")
     names = [n for n in PROMOTE_FILES if n in ep.staged_blobs]
     description = None
+    current = ""
     ghost_client = None
     if take:
         current = yt.get_description(ep.video_id)
-        yt_take = _youtube_text(take)
-        description = current if current.startswith(yt_take) else f"{yt_take}\n\n{current}".rstrip("\n")
+        base = _without_take(current, ep.take)  # a take an earlier run already put there
+        description = f"{_youtube_text(take)}\n\n{base}".rstrip("\n")
         if len(description) > yt.MAX_DESCRIPTION:
             over = len(description) - yt.MAX_DESCRIPTION
             return _refuse(f"your take is too long for the YouTube description by {over} characters; "
                            "shorten it and reply again. Nothing was changed.")
         if ep.ghost_post_id and ep.ghost_updated_at:
             ghost_client = _ghost_client()  # fail now, not after the video is scheduled
-    return slot, names, description, ghost_client
+    return slot, names, description, current, ghost_client
 
 
 def approve(code: str, take: str | None, now: datetime) -> str:
@@ -186,9 +239,9 @@ def approve(code: str, take: str | None, now: datetime) -> str:
         raise ValueError("approve needs a timezone-aware 'now'")
     take = (take or "").strip() or None
     with _locked():
-        ep = _find(code)
-        if ep is None:
-            return _refuse("No staged episode with that code. Nothing was changed.")
+        ep = _lookup(code)
+        if isinstance(ep, str):
+            return ep
         refusal = _status_refusal(ep)
         if refusal:
             return refusal
@@ -196,23 +249,25 @@ def approve(code: str, take: str | None, now: datetime) -> str:
         checked = _validate(ep, take, now)
         if isinstance(checked, str):
             return checked
-        slot, names, description, ghost_client = checked
-
-        if take and ep.take != take:
-            ep.take = take
-            state.save_episode(ep)
+        slot, names, description, current_description, ghost_client = checked
 
         # 1. public files (idempotent; skipped when an earlier run already completed them)
         if not all(n in ep.public_blobs for n in names):
             ep.public_blobs.update(storage.promote(ep.slug, names))
-            state.save_episode(ep)
+            _mark(ep, MARK_PROMOTED)
 
-        # 2. YouTube: description, schedule, playlist
+        # 2. YouTube: description, schedule, playlist. ``ep.take`` is the take now at the top of
+        # the description, so it is saved only once the description holds it.
         if description is not None:
-            yt.update_description(ep.video_id, description)
+            if description != current_description:
+                yt.update_description(ep.video_id, description)
+            ep.take = take
+            _mark(ep, MARK_DESCRIPTION)
         publish_now = slot <= now
         scheduled = yt.schedule_publish(ep.video_id, now if publish_now else slot)
+        _mark(ep, MARK_SCHEDULED)
         yt.set_playlist_privacy(yt.ensure_playlist(), "public")
+        _mark(ep, MARK_PLAYLIST)
 
         # 3. Ghost take (guarded: only an untouched draft is written)
         ghost_filled = None
@@ -251,15 +306,38 @@ def _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled) -> str:
     return "\n".join(lines)
 
 
+def _progress_text(ep: state.EpisodeState) -> str | None:
+    """What a failed approve already did, or None when it did nothing public."""
+    done = []
+    if ep.public_blobs or MARK_PROMOTED in ep.completed:
+        done.append("the episode files are already in the public podcast container")
+    if MARK_DESCRIPTION in ep.completed:
+        done.append("your take is already in the YouTube description")
+    if MARK_SCHEDULED in ep.completed:
+        done.append("the YouTube video is already scheduled or public")
+    if MARK_PLAYLIST in ep.completed:
+        done.append('the "Paper to Practice" playlist is already public')
+    return "; ".join(done) or None
+
+
 def skip(code: str) -> str:
-    """Skip the staged episode that ``code`` belongs to. Publishes, schedules and promotes nothing."""
+    """Skip the staged episode that ``code`` belongs to. Publishes, schedules and promotes nothing.
+
+    Refused when an earlier approve already made something public: that approval is unfinished,
+    not skippable, and has to be completed with ``approve``.
+    """
     with _locked():
-        ep = _find(code)
-        if ep is None:
-            return _refuse("No staged episode with that code. Nothing was changed.")
+        ep = _lookup(code)
+        if isinstance(ep, str):
+            return ep
         refusal = _status_refusal(ep)
         if refusal:
             return refusal
+        progress = _progress_text(ep)
+        if progress:
+            return _refuse(f"an earlier approval of {ep.paper_title} was only part done: {progress}. "
+                           f"It cannot be skipped now; finish it by replying: approve {ep.approval_code}. "
+                           "Nothing was changed.")
         ep.status = "skipped"
         state.save_episode(ep)
     return (f"Skipped: {ep.paper_title}. Nothing was published or scheduled; "

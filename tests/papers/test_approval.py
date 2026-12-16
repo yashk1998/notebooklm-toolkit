@@ -1,10 +1,11 @@
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
-from notebooklm.papers import approval, state
+from notebooklm.papers import approval, feed, state
 from notebooklm.papers.ghost import GhostError
 from notebooklm.papers.state import EpisodeState, load_episode, save_episode
 
@@ -76,11 +77,11 @@ class ApprovalBase(unittest.TestCase):
                 raise self.fail["promote"]
             return {n: f"https://pub.example/podcast/episodes/{slug}/{n}" for n in names}
 
+        self.link_hours = []
         patches = [
             mock.patch.object(state, "PAPERS_DIR", Path(tmp.name)),
             mock.patch.object(approval.storage, "promote", promote),
-            mock.patch.object(approval.storage, "staging_link",
-                              lambda blob, hours=96: f"https://stage.example/{blob}?sig=abc"),
+            mock.patch.object(approval.storage, "staging_link", self._staging_link),
             mock.patch.object(approval.yt, "get_description", step("get_description", lambda v: self.desc)),
             mock.patch.object(approval.yt, "update_description", update_desc),
             mock.patch.object(approval.yt, "schedule_publish", schedule),
@@ -92,6 +93,10 @@ class ApprovalBase(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def _staging_link(self, blob, hours=96):
+        self.link_hours.append(hours)
+        return f"https://stage.example/{blob}?sig=abc"
 
     def names(self):
         return [n for n, _, _ in self.log]
@@ -122,6 +127,29 @@ class CodeTests(unittest.TestCase):
         self.assertEqual(m.call_count, 6)
 
 
+class UniqueCodeTests(ApprovalBase):
+    def test_avoids_existing_codes_case_insensitively(self):
+        codes = iter(["abc234", "ABC234", "XYZ789"])
+        with mock.patch.object(approval, "new_code", side_effect=lambda: next(codes).upper()):
+            self.assertEqual(approval.new_unique_code(["ABC234", None]), "XYZ789")
+
+    def test_default_checks_every_saved_episode(self):
+        self.save(slug="2026-12-18-a", approval_code="AAAAAA")
+        self.save(slug="2026-12-18-b", approval_code="BBBBBB", status="skipped")
+        codes = iter(["AAAAAA", "BBBBBB", "CCCCCC"])
+        with mock.patch.object(approval, "new_code", side_effect=lambda: next(codes)):
+            self.assertEqual(approval.new_unique_code(), "CCCCCC")
+
+    def test_code_shared_by_two_episodes_is_refused_for_approve_and_skip(self):
+        self.save(slug="2026-12-18-a")
+        self.save(slug="2026-12-22-b")
+        for out in (approval.approve(CODE, None, BEFORE), approval.skip(CODE)):
+            self.assertTrue(out.startswith(approval.REFUSED), out)
+            self.assertIn("more than one episode", out)
+        self.assertEqual(self.log, [])
+        self.assertEqual({e.status for e in state.all_episodes()}, {"staged"})
+
+
 class RequestTextTests(ApprovalBase):
     def test_lists_everything_yash_needs(self):
         text = approval.request_text(make_ep())
@@ -136,6 +164,14 @@ class RequestTextTests(ApprovalBase):
         ):
             self.assertIn(needle, text)
         self.assertRegex(text.lower(), r"publish the blog only after (you )?approv")
+
+    def test_audio_link_uses_the_longest_lifetime(self):
+        approval.request_text(make_ep())
+        self.assertEqual(self.link_hours, [approval.storage.MAX_SAS_HOURS])
+        self.assertEqual(approval.storage.MAX_SAS_HOURS, 167)
+        text = approval.request_text(make_ep())
+        self.assertIn("167 hours", text)
+        self.assertNotIn("4 days", text)
 
     def test_requires_a_code(self):
         with self.assertRaises(ValueError):
@@ -345,6 +381,25 @@ class ApproveTests(ApprovalBase):
         out = approval.approve(CODE, None, BEFORE)
         self.assertIn("draft", out.lower())
 
+    def test_late_approval_is_in_the_next_feed(self):
+        self.save(mp3_bytes=1234, duration_s=600.0)
+        approval.approve(CODE, None, AFTER)
+        xml = feed.build_feed([load_episode("2026-12-22-some-paper")], AFTER)
+        guids = [g.text for g in ET.fromstring(xml).iter("guid")]
+        self.assertEqual(guids, ["2026-12-22-some-paper"])
+
+    def test_approval_before_the_slot_is_not_in_the_feed_until_the_slot(self):
+        self.save()
+        approval.approve(CODE, None, BEFORE)
+        ep = load_episode("2026-12-22-some-paper")
+        self.assertEqual(list(ET.fromstring(feed.build_feed([ep], BEFORE)).iter("guid")), [])
+        self.assertEqual([g.text for g in ET.fromstring(feed.build_feed([ep], AFTER)).iter("guid")], [ep.slug])
+
+    def test_short_take_is_not_mistaken_for_the_existing_description(self):
+        self.save()
+        approval.approve(CODE, "How", BEFORE)  # the description itself starts with "How"
+        self.assertEqual(self.desc, "How\n\n" + BASE_DESC)
+
     def test_feed_is_left_to_publish_due(self):
         self.assertFalse(hasattr(approval, "feed"))  # approval never imports or writes the feed
 
@@ -393,6 +448,35 @@ class PartialFailureTests(ApprovalBase):
         self.assertFalse(out.startswith(approval.REFUSED), out)
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "approved")
         self.assertEqual(self.desc.count("Worth a read."), 1)
+
+    def test_resume_with_a_different_take_leaves_exactly_the_new_one(self):
+        self.fail["schedule_publish"] = RuntimeError("quota")
+        self.save()
+        with self.assertRaises(RuntimeError):
+            approval.approve(CODE, "Take A.", BEFORE)
+        self.assertEqual(self.desc, "Take A.\n\n" + BASE_DESC)
+        self.assertEqual(load_episode("2026-12-22-some-paper").take, "Take A.")  # saved once it was applied
+        del self.fail["schedule_publish"]
+        approval.approve(CODE, "Take B.", BEFORE)
+        self.assertEqual(self.desc, "Take B.\n\n" + BASE_DESC)
+        self.assertNotIn("Take A.", self.desc)
+        self.assertEqual(self.ghost.calls[-1][3], "Take B.")
+        self.assertEqual(load_episode("2026-12-22-some-paper").take, "Take B.")
+
+    def test_take_is_not_saved_when_the_description_update_fails(self):
+        self.fail["update_description"] = RuntimeError("quota")
+        self.save()
+        with self.assertRaises(RuntimeError):
+            approval.approve(CODE, "Take A.", BEFORE)
+        self.assertIsNone(load_episode("2026-12-22-some-paper").take)
+        self.assertEqual(self.desc, BASE_DESC)
+
+    def test_progress_markers_are_recorded_per_step(self):
+        self.save()
+        approval.approve(CODE, "t", BEFORE)
+        self.assertEqual(load_episode("2026-12-22-some-paper").completed,
+                         [approval.MARK_PROMOTED, approval.MARK_DESCRIPTION,
+                          approval.MARK_SCHEDULED, approval.MARK_PLAYLIST])
 
     def test_rerun_without_take_reuses_the_saved_take(self):
         self.fail["ensure_playlist"] = RuntimeError("boom")
@@ -453,6 +537,46 @@ class SkipTests(ApprovalBase):
         out = approval.approve(CODE, "t", BEFORE)
         self.assertIn("already approved/skipped", out)
         self.assertEqual(self.log, [])
+
+    def test_skip_after_a_part_done_approve_is_refused(self):
+        cases = {
+            "schedule_publish": "already in the public podcast container",
+            "ensure_playlist": "already scheduled or public",
+            "set_playlist_privacy": "already scheduled or public",
+        }
+        for failing, needle in cases.items():
+            with self.subTest(failing=failing):
+                self.fail = {failing: RuntimeError("boom")}
+                self.save()
+                with self.assertRaises(RuntimeError):
+                    approval.approve(CODE, "t", BEFORE)
+                self.log.clear()
+                out = approval.skip(CODE)
+                self.assertTrue(out.startswith(approval.REFUSED), out)
+                self.assertIn(needle, out)
+                self.assertIn(f"approve {CODE}", out)
+                self.assertNotIn("Nothing was published", out)
+                self.assertEqual(load_episode("2026-12-22-some-paper").status, "staged")
+                self.assertEqual(self.log, [])
+
+    def test_skip_after_ghost_failure_is_refused_then_approve_finishes(self):
+        self.ghost.error = GhostError("down")
+        self.save()
+        with self.assertRaises(GhostError):
+            approval.approve(CODE, "t", BEFORE)
+        self.assertTrue(approval.skip(CODE).startswith(approval.REFUSED))
+        self.ghost.error = None
+        approval.approve(CODE, "t", BEFORE)
+        self.assertEqual(load_episode("2026-12-22-some-paper").status, "approved")
+
+    def test_skip_is_still_allowed_when_approve_failed_before_anything_public(self):
+        self.fail["promote"] = RuntimeError("copy failed")
+        self.save()
+        with self.assertRaises(RuntimeError):
+            approval.approve(CODE, "t", BEFORE)
+        out = approval.skip(CODE)
+        self.assertFalse(out.startswith(approval.REFUSED), out)
+        self.assertEqual(load_episode("2026-12-22-some-paper").status, "skipped")
 
     def test_skip_after_approve_refused(self):
         self.save()
