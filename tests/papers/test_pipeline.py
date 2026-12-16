@@ -482,6 +482,27 @@ class RunWeekTests(unittest.TestCase):
             self.assertIn(CODE_URL, added)
             self.assertEqual(h.calls["discover_sources"], 2)
 
+    def test_rerun_never_rechecks_a_source_already_added(self):
+        import json
+
+        with Harness(self, crash={"add_source_urls#2"}) as h:  # alpha's code URL
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline.run_week(NOW)
+            chosen_path = h.root / "uploads" / SLUG1 / "chosen.json"
+            data = json.loads(chosen_path.read_text())
+            data["fallback_urls"] = ["https://example.org/alpha.pdf"]
+            chosen_path.write_text(json.dumps(data))
+            h.url_ok = lambda url: url != ALPHA_URL  # a transient failure for the paper URL
+            checked_before = len(h.args["url_resolves"])
+            pipeline.run_week(NOW)
+            added = [u for kw in h.args["add_source_urls"] for u in kw["args"][1]]
+            self.assertEqual(added.count(ALPHA_URL), 1)
+            self.assertNotIn("https://example.org/alpha.pdf", added)
+            self.assertEqual(added.count(CODE_URL), 1)
+            self.assertEqual(load_episode(SLUG1).paper_url, ALPHA_URL)
+            rechecked = [kw["args"][0] for kw in h.args["url_resolves"][checked_before:]]
+            self.assertNotIn(ALPHA_URL, rechecked)
+
     def test_thumbnail_refusal_is_not_fatal(self):
         with Harness(self) as h:
             h.thumbnail_error = HttpError(mock.Mock(status=403, reason="Forbidden"), b"forbidden")

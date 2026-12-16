@@ -430,12 +430,22 @@ def _open(page, url: str) -> None:
         time.sleep(SETTLE_SECONDS)
 
 
+_SOURCE_MARK = "sources:url:"
+
+
 def _source_urls(ep: EpisodeState) -> list[str]:
-    """Paper and code URLs that resolve; a dead paper URL falls back to the dair-ai link."""
+    """Paper and code URLs still to add that resolve; a dead paper URL falls back to the dair-ai link.
+
+    URLs an earlier run already added are skipped without re-checking them, so a transient
+    failure on a re-run can neither add a fallback as a duplicate nor rewrite ``paper_url``.
+    """
     chosen, fallbacks = _load_chosen(ep)
+    added = {m[len(_SOURCE_MARK):] for m in ep.completed if m.startswith(_SOURCE_MARK)}
     urls: list[str] = []
     paper = chosen.paper_url.strip()
-    if url_resolves(paper):
+    if added & {paper, *fallbacks}:
+        pass  # the paper itself (or its fallback) is already a source
+    elif url_resolves(paper):
         urls.append(paper)
     else:
         alt = next((u for u in fallbacks if url_resolves(u)), None)
@@ -451,7 +461,7 @@ def _source_urls(ep: EpisodeState) -> list[str]:
                   "fallback; skipping it as a source (web research still runs)")
     for url in chosen.code_urls:
         url = url.strip()
-        if url in urls:
+        if url in urls or url in added:
             continue
         if url_resolves(url):
             urls.append(url)
@@ -464,7 +474,7 @@ def _add_sources(page, ep: EpisodeState, d: Path) -> None:
     if not _done(ep, "sources:urls"):
         # One marker per URL, so a crash part-way never adds a source twice.
         for url in _source_urls(ep):
-            marker = f"sources:url:{url}"
+            marker = f"{_SOURCE_MARK}{url}"
             if not _done(ep, marker):
                 sources.add_source_urls(page, [url], screenshot_dir=d)
                 _mark(ep, marker)
