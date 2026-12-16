@@ -57,7 +57,9 @@ summary.
   Cinematic / Short / Explainer, focus prompt, "Generate now"; ~16 min), wait,
   download (720p mp4), ask questions (single-line, send button), delete notebook.
   Audio dialog offers Deep Dive / Brief / Immersive, language, **Length**, focus
-  prompt; not yet exercised end to end. Infographic tile exists; not yet exercised.
+  prompt; not yet exercised end to end. Infographic verified live (Customize
+  dialog: orientation, visual style, level of detail, describe prompt,
+  "Generate now"; ~1.5 min; downloads as PNG via the row's More → Download).
 - Each video/audio/infographic uses Yash's daily NotebookLM generation allowance:
   6 per week here.
 - **YouTube**: OAuth app in GCP project `notebooklm-yt-35834` (In production,
@@ -327,9 +329,13 @@ touches a published post.
 - **Missed runs.** The Orca automation uses its missed-run policy so a run missed
   while the Mac slept runs on wake; optional `pmset` wake at 07:25 for reliability.
 - **Image shapes.** Podcast episode art must be square; Ghost's header works best
-  landscape. If NotebookLM's infographic is portrait (confirm in the spike), the
-  header and episode art are rendered from the approved template around the
-  infographic, and the full infographic goes inside the post.
+  landscape. Measured in the spike (2026-12-16): with the dialog's default
+  Landscape orientation, NotebookLM's infographic downloads as a **2720x1530 PNG**
+  (16:9 landscape, RGBA, about 4 MB) with a small "Gemini Notebook" mark in the
+  bottom-right corner. It is not portrait, so it can serve as the Ghost header
+  as-is; square episode art is rendered from the approved template around the
+  infographic, and the full infographic goes inside the post. (The dialog also
+  offers Portrait and Square orientations; `trigger_infographic` keeps Landscape.)
 - **Draft previews.** Before approval the draft's video is private and its audio
   player points at the future public URL, so both look broken in preview; Yash
   publishes a post only after approving its episode (the approval message says so).

@@ -9,7 +9,7 @@ except ImportError:
 from notebooklm.auth import AuthManager
 from notebooklm.library import NotebookLibrary
 from notebooklm.query import ask_notebooklm
-from notebooklm.download import download_all_media
+from notebooklm.download import download_all_media, download_infographic
 from notebooklm.discovery import list_notebooks_from_web
 from notebooklm.create import create_notebook
 from notebooklm.sources import (
@@ -20,6 +20,7 @@ from notebooklm.sources import (
 )
 from notebooklm.generation import (
     trigger_audio_overview,
+    trigger_infographic,
     trigger_video_overview,
     wait_for_overviews,
     wait_for_video_overview,
@@ -32,6 +33,7 @@ __all__ = [
     "NotebookLibrary",
     "ask_notebooklm",
     "download_all_media",
+    "download_infographic",
     "list_notebooks_from_web",
     "create_notebook",
     "add_source_url",
@@ -39,6 +41,7 @@ __all__ = [
     "discover_sources",
     "wait_for_sources_ready",
     "trigger_audio_overview",
+    "trigger_infographic",
     "trigger_video_overview",
     "wait_for_overviews",
     "wait_for_video_overview",

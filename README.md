@@ -307,11 +307,11 @@ notebooklm-toolkit/
 │   ├── library.py       # NotebookLibrary — local CRUD
 │   ├── query.py         # ask_notebooklm()
 │   ├── discovery.py     # list_notebooks_from_web()
-│   ├── download.py      # download_all_media()
+│   ├── download.py      # download_all_media(), download_infographic()
 │   ├── create.py        # create_notebook() (never touches existing notebooks)
 │   ├── delete.py        # delete_notebook(), guarded by id + exact title
 │   ├── sources.py       # add website sources / Discover / Gemini-suggested URLs
-│   ├── generation.py    # trigger + wait for Audio/Video Overviews
+│   ├── generation.py    # trigger + wait for Audio/Video Overviews and Infographics
 │   ├── metadata.py      # YouTube title/description/tags from notebook sources
 │   ├── gemini.py        # Gemini calls with a model fallback chain
 │   ├── autopipeline.py  # orchestration + state.json checkpoints

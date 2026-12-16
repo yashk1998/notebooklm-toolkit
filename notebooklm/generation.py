@@ -1,4 +1,4 @@
-"""Trigger and wait for NotebookLM Video / Audio Overview generation."""
+"""Trigger and wait for NotebookLM Video / Audio Overview and Infographic generation."""
 
 import re
 import time
@@ -16,6 +16,12 @@ from notebooklm.config import is_logged_out_url
 # silently truncating anything longer.
 AUDIO_LENGTH_LONGEST = "Long"
 FOCUS_PROMPT_MAX_CHARS = 5000
+
+# Customize Infographic dialog, verified live 2026-12-16: orientation
+# Landscape (default) / Portrait / Square, eleven visual styles (Auto-select
+# default), level of detail Concise / Standard (default) / Detailed, and a
+# "Describe the infographic you want to create" textarea with maxlength 5000.
+INFOGRAPHIC_PROMPT_MAX_CHARS = 5000
 
 
 def _expand_studio_sections(page) -> None:
@@ -35,13 +41,21 @@ def _expand_studio_sections(page) -> None:
 
 
 def overview_status(page) -> dict:
-    """Return playable, generating, and failure state for each Studio section."""
+    """Return ready, generating, and failure state for each Studio section.
+
+    Video and audio count ``playable`` rows; the infographic is an image with no
+    Play button, so it counts ``ready`` rows instead.
+    """
     return page.evaluate(OVERVIEW_STATUS_JS)
 
 
 # Studio lists finished items as <artifact-library-item> rows such as
 # "videocam | Engine of AI | 9:59 · Explainer · 1 source"; the icon ligature and
 # the format word say whether a row is a video or an audio overview.
+# Infographic rows (verified live 2026-12-16) read "stacked_bar_chart | <title> |
+# 1 source · 1m ago" with no Play button; their open button carries
+# aria-description="Infographic". While generating, the row reads
+# "progress_activity | Generating Infographic... | based on 1 source".
 OVERVIEW_STATUS_JS = """
 () => {
     const visible = el => !!(el && el.offsetParent);
@@ -58,9 +72,15 @@ OVERVIEW_STATUS_JS = """
         for (let depth = 0; depth < 6 && node.parentElement; depth++) node = node.parentElement;
         return node;
     };
+    const isInfographicRow = (row, text) => {
+        const open = row.querySelector('[aria-description]');
+        if (open && (open.getAttribute('aria-description') || '').trim().toLowerCase() === 'infographic') return true;
+        return /^\\s*stacked_bar_chart\\s*$/m.test(text.split('\\n')[0] || '') || /^\\s*generating infographic/m.test(text);
+    };
     const result = {
         video: {playable: 0, failed: false, generating: false},
         audio: {playable: 0, failed: false, generating: false},
+        infographic: {ready: 0, generating: false, failed: false},
     };
     for (const button of document.querySelectorAll('button,[role="button"]')) {
         if (!visible(button)) continue;
@@ -78,8 +98,16 @@ OVERVIEW_STATUS_JS = """
     }
     for (const row of document.querySelectorAll('artifact-library-item')) {
         const text = (row.innerText || '').toLowerCase();
+        const failed = /failed|try again|could not generate|couldn't generate/.test(text);
+        if (isInfographicRow(row, text)) {
+            if (failed) result.infographic.failed = true;
+            else if (row.querySelector('[data-generating="true"]') || /^\\s*generating infographic/m.test(text)) {
+                result.infographic.generating = true;
+            } else result.infographic.ready += 1;
+            continue;
+        }
         const kind = kindOf(text);
-        if (kind && /failed|try again|could not generate|couldn't generate/.test(text)) result[kind].failed = true;
+        if (kind && failed) result[kind].failed = true;
     }
     return result;
 }
@@ -301,7 +329,7 @@ def _trigger_overview(
     try:
         _wait_for_studio(page, timeout_seconds=15)
         status = overview_status(page).get(section.split()[0].lower(), {})
-        if status.get("playable") or status.get("generating"):
+        if status.get("playable") or status.get("ready") or status.get("generating"):
             print(f"  {section} already exists or is generating; skipping trigger.")
             return
 
@@ -368,6 +396,26 @@ def trigger_audio_overview(
     )
 
 
+def trigger_infographic(
+    page,
+    prompt: Optional[str] = None,
+    screenshot_dir: Optional[Path] = None,
+) -> None:
+    """Trigger Infographic generation in an open notebook page.
+
+    The Studio "Infographic" tile opens "Customize Infographic"; ``prompt`` goes
+    in its "Describe the infographic you want to create" field. Orientation
+    (Landscape), visual style (Auto-select) and level of detail (Standard) keep
+    NotebookLM's defaults. Skips when an infographic is ready or generating.
+    """
+    if prompt and len(prompt) > INFOGRAPHIC_PROMPT_MAX_CHARS:
+        raise ValueError(
+            f"Infographic prompt is {len(prompt)} characters; the dialog "
+            f"accepts at most {INFOGRAPHIC_PROMPT_MAX_CHARS}."
+        )
+    _trigger_overview(page, "Infographic", prompt, screenshot_dir)
+
+
 def wait_for_overviews(
     notebook_url: str,
     min_video: int = 1,
@@ -375,9 +423,10 @@ def wait_for_overviews(
     timeout_seconds: int = 2400,
     poll_seconds: int = 60,
     headless: bool = True,
+    min_infographic: int = 0,
 ) -> bool:
-    """Poll until required Video and Audio Overview items are playable."""
-    if min_video < 0 or min_audio < 0:
+    """Poll until the required Video/Audio Overviews are playable and Infographics ready."""
+    if min_video < 0 or min_audio < 0 or min_infographic < 0:
         raise ValueError("Overview minimums cannot be negative.")
     deadline = time.time() + timeout_seconds
 
@@ -401,34 +450,39 @@ def wait_for_overviews(
                 status = overview_status(page)
                 video = status.get("video", {})
                 audio = status.get("audio", {})
+                infographic = status.get("infographic", {})
                 if min_video and video.get("failed"):
                     print("  Video Overview generation failed; NotebookLM says to try again.")
                     return False
                 if min_audio and audio.get("failed"):
                     print("  Audio Overview generation failed; NotebookLM says to try again.")
                     return False
+                if min_infographic and infographic.get("failed"):
+                    print("  Infographic generation failed; NotebookLM says to try again.")
+                    return False
 
                 video_count = int(video.get("playable", 0))
                 audio_count = int(audio.get("playable", 0))
-                if video_count >= min_video and audio_count >= min_audio:
-                    print(
-                        "  Overview generation complete: "
-                        f"video {video_count}/{min_video}, "
-                        f"audio {audio_count}/{min_audio}."
-                    )
+                infographic_count = int(infographic.get("ready", 0))
+                counts = (
+                    f"video {video_count}/{min_video}, "
+                    f"audio {audio_count}/{min_audio}, "
+                    f"infographic {infographic_count}/{min_infographic}"
+                )
+                if (
+                    video_count >= min_video
+                    and audio_count >= min_audio
+                    and infographic_count >= min_infographic
+                ):
+                    print(f"  Overview generation complete: {counts}.")
                     return True
 
                 if time.time() >= deadline:
-                    print(
-                        "  Timed out waiting for overviews: "
-                        f"video {video_count}/{min_video}, "
-                        f"audio {audio_count}/{min_audio}."
-                    )
+                    print(f"  Timed out waiting for overviews: {counts}.")
                     return False
                 remaining = int(deadline - time.time())
                 print(
-                    f"  Not ready: video {video_count}/{min_video}, "
-                    f"audio {audio_count}/{min_audio}; waiting {poll_seconds}s "
+                    f"  Not ready: {counts}; waiting {poll_seconds}s "
                     f"(timeout in {remaining}s)..."
                 )
                 time.sleep(poll_seconds)

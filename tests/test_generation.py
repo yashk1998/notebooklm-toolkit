@@ -4,10 +4,14 @@ from unittest.mock import patch
 from notebooklm.generation import (
     AUDIO_LENGTH_LONGEST,
     FOCUS_PROMPT_MAX_CHARS,
+    INFOGRAPHIC_PROMPT_MAX_CHARS,
+    OVERVIEW_STATUS_JS,
     _choose_length,
     overview_status,
     trigger_audio_overview,
+    trigger_infographic,
     trigger_video_overview,
+    wait_for_overviews,
     wait_for_video_overview,
 )
 
@@ -96,6 +100,99 @@ class GenerationTests(unittest.TestCase):
         _choose_length(FakeDialog(page), "Audio Overview", None)
         self.assertFalse(page.dropdown.clicked)
 
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation._confirm_dialog")
+    @patch("notebooklm.generation._open_customize_dialog", return_value="dialog")
+    @patch("notebooklm.generation.overview_status")
+    def test_trigger_infographic_targets_infographic_tile(
+        self, status, open_dialog, confirm, _wait
+    ):
+        status.return_value = _status()
+        trigger_infographic("page", prompt="Highlight the three key results.")
+        open_dialog.assert_called_once_with("page", "Infographic")
+        confirm.assert_called_once_with(
+            "dialog", "Infographic", "Highlight the three key results."
+        )
+
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation._confirm_dialog")
+    @patch("notebooklm.generation._open_customize_dialog", return_value="dialog")
+    @patch("notebooklm.generation.overview_status")
+    def test_trigger_infographic_skips_when_one_is_ready_or_generating(
+        self, status, open_dialog, confirm, _wait
+    ):
+        for infographic in (
+            {"ready": 1, "generating": False, "failed": False},
+            {"ready": 0, "generating": True, "failed": False},
+        ):
+            status.return_value = _status(infographic=infographic)
+            trigger_infographic("page")
+        open_dialog.assert_not_called()
+        confirm.assert_not_called()
+
+    @patch("notebooklm.generation._trigger_overview")
+    def test_trigger_infographic_rejects_prompt_longer_than_field(self, trigger):
+        with self.assertRaises(ValueError):
+            trigger_infographic("page", prompt="x" * (INFOGRAPHIC_PROMPT_MAX_CHARS + 1))
+        trigger.assert_not_called()
+
+    def test_status_js_counts_infographic_rows(self):
+        self.assertIn("infographic: {ready: 0, generating: false, failed: false}", OVERVIEW_STATUS_JS)
+        self.assertIn("result.infographic.ready += 1", OVERVIEW_STATUS_JS)
+        page = FakeEvaluatePage(_status(infographic={"ready": 1, "generating": False, "failed": False}))
+        status = overview_status(page)
+        self.assertEqual(set(status), {"video", "audio", "infographic"})
+        self.assertEqual(status["infographic"], {"ready": 1, "generating": False, "failed": False})
+
+    @patch("notebooklm.generation.time.sleep")
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.generation.sync_playwright")
+    @patch("notebooklm.generation.overview_status")
+    def test_wait_for_overviews_waits_for_min_infographic(
+        self, status, playwright, launch, _studio, _sleep
+    ):
+        playwright.return_value = FakePlaywrightManager()
+        context = FakeContext()
+        launch.return_value = context
+        status.side_effect = [
+            _status(infographic={"ready": 0, "generating": True, "failed": False}),
+            _status(infographic={"ready": 1, "generating": False, "failed": False}),
+        ]
+        result = wait_for_overviews(
+            "https://notebooklm.google.com/notebook/id",
+            min_video=0,
+            min_audio=0,
+            min_infographic=1,
+            poll_seconds=1,
+        )
+        self.assertTrue(result)
+        self.assertEqual(status.call_count, 2)
+        self.assertEqual(context.page.reloads, 1)
+        self.assertTrue(context.closed)
+
+    @patch("notebooklm.generation.time.sleep")
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.generation.sync_playwright")
+    @patch("notebooklm.generation.overview_status")
+    def test_wait_for_overviews_stops_on_failed_infographic(
+        self, status, playwright, launch, _studio, _sleep
+    ):
+        playwright.return_value = FakePlaywrightManager()
+        launch.return_value = FakeContext()
+        status.return_value = _status(
+            infographic={"ready": 0, "generating": False, "failed": True}
+        )
+        self.assertFalse(
+            wait_for_overviews(
+                "https://notebooklm.google.com/notebook/id",
+                min_video=0,
+                min_audio=0,
+                min_infographic=1,
+            )
+        )
+
     @patch("notebooklm.generation.wait_for_overviews", return_value=True)
     def test_wait_for_video_overview_is_backward_compatible_wrapper(self, wait):
         result = wait_for_video_overview(
@@ -180,6 +277,54 @@ class FakeDialog:
 
     def locator(self, selector):
         return FakeLocator([self.page.dropdown])
+
+
+def _status(infographic=None):
+    return {
+        "video": {"playable": 0, "failed": False, "generating": False},
+        "audio": {"playable": 0, "failed": False, "generating": False},
+        "infographic": infographic
+        or {"ready": 0, "generating": False, "failed": False},
+    }
+
+
+class FakeNotebookPage:
+    url = "https://notebooklm.google.com/notebook/id"
+
+    def __init__(self):
+        self.reloads = 0
+
+    def set_viewport_size(self, size):
+        pass
+
+    def goto(self, url, **kwargs):
+        pass
+
+    def reload(self, **kwargs):
+        self.reloads += 1
+
+    def query_selector_all(self, selector):
+        return []
+
+
+class FakeContext:
+    def __init__(self):
+        self.page = FakeNotebookPage()
+        self.closed = False
+
+    def new_page(self):
+        return self.page
+
+    def close(self):
+        self.closed = True
+
+
+class FakePlaywrightManager:
+    def __enter__(self):
+        return object()
+
+    def __exit__(self, *exc):
+        return False
 
 
 class PathLike:

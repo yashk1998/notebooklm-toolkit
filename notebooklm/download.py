@@ -1,8 +1,9 @@
+import re
 import sys
 import time
 import shutil
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from patchright.sync_api import sync_playwright
 
@@ -241,3 +242,139 @@ def download_all_media(
             ctx.close()
 
     return saved_files
+
+
+# Studio rows for finished infographics, verified live 2026-12-16. A row reads
+# "stacked_bar_chart | Unread | <title> | 1 source · 1m ago | more_vert": no Play
+# button (it is an image), so download_all_media never sees it. Its open button
+# carries aria-description="Infographic"; while generating, the row reads
+# "progress_activity | Generating Infographic... | based on 1 source".
+INFOGRAPHIC_ROWS_JS = """
+() => Array.from(document.querySelectorAll('artifact-library-item')).map((row, index) => {
+    const text = row.innerText || '';
+    const open = row.querySelector('[aria-description]');
+    const kind = ((open && open.getAttribute('aria-description')) || '').trim().toLowerCase();
+    const icon = (text.trim().split('\\n')[0] || '').trim();
+    const generating = !!row.querySelector('[data-generating="true"]')
+        || /^\\s*generating infographic/im.test(text);
+    const title = row.querySelector('[data-testid="artifact-title"]');
+    return {
+        index,
+        title: title ? title.innerText.trim() : '',
+        infographic: kind === 'infographic' || icon === 'stacked_bar_chart',
+        generating,
+    };
+}).filter(row => row.infographic && !row.generating)
+"""
+
+
+def _safe_filename(name: str) -> str:
+    return "".join(c if c.isalnum() or c in " _-." else "_" for c in name).strip() or "infographic"
+
+
+def _wait_for_new_file(folder: Path, before: set, timeout_seconds: float = 60) -> Optional[Path]:
+    """Return the newest finished file in ``folder`` that was not in ``before``."""
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        time.sleep(1)
+        new_files = [
+            p for p in folder.iterdir()
+            if p.is_file()
+            and p.resolve() not in before
+            and not p.name.endswith(".crdownload")
+        ]
+        if not new_files:
+            continue
+        candidate = max(new_files, key=lambda f: f.stat().st_mtime)
+        size = candidate.stat().st_size
+        time.sleep(1.5)
+        if candidate.exists() and size > 0 and candidate.stat().st_size == size:
+            return candidate
+    return None
+
+
+def _wait_for_infographic_rows(page, timeout_seconds: float = 30) -> list:
+    deadline = time.time() + timeout_seconds
+    while True:
+        rows = page.evaluate(INFOGRAPHIC_ROWS_JS)
+        if rows:
+            return rows
+        if time.time() >= deadline:
+            return []
+        time.sleep(1)
+
+
+def download_infographic(
+    notebook_url: str,
+    output_dir: str,
+    headless: bool = True,
+) -> Optional[Path]:
+    """Download the newest finished Infographic in a notebook's Studio panel.
+
+    Uses the row's More -> Download menu item (NotebookLM serves a PNG, 2720x1530
+    for the default Landscape orientation) and names the file from the row title.
+    Returns the saved path, or None when no finished infographic is listed or the
+    download does not arrive.
+    """
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    with sync_playwright() as p:
+        ctx = BrowserFactory.launch_persistent_context(p, headless=headless)
+        page = ctx.new_page()
+        page.set_viewport_size({"width": 1600, "height": 900})
+        cdp = ctx.new_cdp_session(page)
+        cdp.send("Browser.setDownloadBehavior", {
+            "behavior": "allow",
+            "downloadPath": str(output_path.resolve()),
+        })
+        try:
+            print("  Opening notebook...")
+            page.goto(notebook_url, wait_until="domcontentloaded", timeout=30000)
+            time.sleep(5)
+            if is_logged_out_url(page.url):
+                print("Not authenticated.")
+                return None
+
+            rows = _wait_for_infographic_rows(page)
+            if not rows:
+                print("  No finished infographic found in Studio.")
+                return None
+            # Studio lists newest items first.
+            target = rows[0]
+            title = target.get("title") or "infographic"
+            print(f"  Downloading infographic: '{title}'")
+
+            row = page.locator("artifact-library-item").nth(target["index"])
+            before = {f.resolve() for f in output_path.iterdir() if f.is_file()}
+            row.get_by_role("button", name="More").first.click(timeout=5000)
+            time.sleep(1.5)
+
+            menu = page.locator('[role="menuitem"]').filter(
+                has_text=re.compile(r"download", re.I)
+            )
+            download_item = None
+            for index in range(menu.count()):
+                if menu.nth(index).is_visible():
+                    download_item = menu.nth(index)
+                    break
+            if download_item is None:
+                print("     Download option not found in menu")
+                close_overlays(page)
+                return None
+            download_item.click(timeout=5000)
+
+            print("     Waiting for download (up to 60s)...")
+            found = _wait_for_new_file(output_path, before, timeout_seconds=60)
+            if found is None:
+                print(f"     No downloaded file detected in {output_path}")
+                return None
+
+            dest = output_path / f"{_safe_filename(title)}{found.suffix or '.png'}"
+            if found != dest:
+                found.replace(dest)
+            size_mb = dest.stat().st_size / (1024 * 1024)
+            print(f"     Saved: {dest.name} ({size_mb:.1f} MB)")
+            return dest
+        finally:
+            ctx.close()
