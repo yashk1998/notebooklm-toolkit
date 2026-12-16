@@ -39,7 +39,8 @@ class EpisodeState:
     staged_blobs: dict[str, str] = field(default_factory=dict)
     public_blobs: dict[str, str] = field(default_factory=dict)
     approval_code: str | None = None
-    take: int | None = None
+    take: str | None = None
+    why_picked: str | None = None
     mp3_bytes: int | None = None
     duration_s: float | None = None
     failures: dict[str, int] = field(default_factory=dict)

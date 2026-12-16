@@ -60,6 +60,8 @@ class EpisodeStateTests(TempDataDirCase):
             mp3_bytes=1000,
             duration_s=61.5,
             failures={"video": 1},
+            take="My own words.",
+            why_picked="Teaches tool use well.",
         )
         ep.completed.append("brief")
         save_episode(ep)

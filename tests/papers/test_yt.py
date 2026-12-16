@@ -76,6 +76,12 @@ class FakeService:
             pl = {"id": f"PL{self.next_id}", **kw["body"]}
             self.playlists_db.append(pl)
             return pl
+        if (name, method) == ("playlists", "update"):
+            body = json.loads(json.dumps(kw["body"]))
+            for pl in self.playlists_db:
+                if pl["id"] == body["id"]:
+                    pl.update({k: v for k, v in body.items() if k != "id"})
+            return body
         if (name, method) == ("playlistItems", "list"):
             return {"items": [i for i in self.items_db
                               if i["snippet"]["playlistId"] == kw["playlistId"]
@@ -322,3 +328,56 @@ class UploadAndThumbnailTests(YtTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GetDescriptionTests(YtTestBase):
+    def test_returns_current_description(self):
+        self.svc.videos_db["v1"] = {"id": "v1", "snippet": {"title": "T", "description": "hello"}}
+        self.assertEqual(yt.get_description("v1"), "hello")
+        self.assertEqual(self.svc.methods("videos", "update"), [])
+
+    def test_missing_description_is_empty(self):
+        self.svc.videos_db["v1"] = {"id": "v1", "snippet": {"title": "T"}}
+        self.assertEqual(yt.get_description("v1"), "")
+
+    def test_unknown_video_raises(self):
+        with self.assertRaises(LookupError):
+            yt.get_description("nope")
+
+
+class PlaylistPrivacyTests(YtTestBase):
+    def _playlist(self, privacy="private"):
+        self.svc.playlists_db.append({
+            "id": "PL9",
+            "snippet": {"title": "Paper to Practice", "description": "d", "defaultLanguage": "en",
+                        "tags": ["x"], "channelId": "C"},
+            "status": {"privacyStatus": privacy},
+        })
+
+    def test_makes_public_and_keeps_snippet(self):
+        self._playlist()
+        yt.set_playlist_privacy("PL9", "public")
+        body = self.svc.methods("playlists", "update")[0]["body"]
+        self.assertEqual(body["id"], "PL9")
+        self.assertEqual(body["status"], {"privacyStatus": "public"})
+        self.assertEqual(body["snippet"]["title"], "Paper to Practice")
+        self.assertEqual(body["snippet"]["description"], "d")
+        self.assertEqual(body["snippet"]["defaultLanguage"], "en")
+        self.assertNotIn("channelId", body["snippet"])
+        self.assertEqual(self.svc.playlists_db[0]["status"]["privacyStatus"], "public")
+
+    def test_already_that_privacy_is_not_rewritten(self):
+        self._playlist("public")
+        yt.set_playlist_privacy("PL9", "public")
+        self.assertEqual(self.svc.methods("playlists", "update"), [])
+
+    def test_rejects_unknown_privacy(self):
+        self._playlist()
+        with self.assertRaises(ValueError):
+            yt.set_playlist_privacy("PL9", "everyone")
+        self.assertEqual(self.svc.calls, [])
+
+    def test_unknown_playlist_raises(self):
+        with self.assertRaises(LookupError):
+            yt.set_playlist_privacy("nope", "public")
+        self.assertEqual(self.svc.methods("playlists", "update"), [])

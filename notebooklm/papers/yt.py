@@ -137,6 +137,32 @@ def ensure_playlist(title: str = PLAYLIST_TITLE) -> str:
     return found
 
 
+_PLAYLIST_PRIVACY = ("public", "unlisted", "private")
+_KEEP_PLAYLIST_SNIPPET = ("title", "description", "tags", "defaultLanguage")
+
+
+def set_playlist_privacy(playlist_id: str, privacy: str) -> None:
+    """Set a playlist's privacy, keeping its title, description, tags and language.
+
+    Making a playlist public is a publishing step: callers must hold a valid approval.
+    Does nothing when the playlist already has that privacy.
+    """
+    if privacy not in _PLAYLIST_PRIVACY:
+        raise ValueError(f"privacy must be one of {_PLAYLIST_PRIVACY}, not {privacy!r}")
+    youtube = get_youtube_service()
+    items = youtube.playlists().list(part="snippet,status", id=playlist_id).execute().get("items", [])
+    if not items:
+        raise LookupError(f"YouTube playlist not found: {playlist_id}")
+    current = items[0]
+    if current.get("status", {}).get("privacyStatus") == privacy:
+        return
+    snippet = {k: current.get("snippet", {})[k] for k in _KEEP_PLAYLIST_SNIPPET if k in current.get("snippet", {})}
+    youtube.playlists().update(
+        part="snippet,status",
+        body={"id": playlist_id, "snippet": snippet, "status": {"privacyStatus": privacy}},
+    ).execute()
+
+
 def add_to_playlist(playlist_id: str, video_id: str) -> str:
     """Add the video to the playlist once; returns the playlist item id."""
     youtube = get_youtube_service()
@@ -203,3 +229,9 @@ def update_description(video_id: str, description: str) -> None:
     snippet = {k: current[k] for k in _KEEP_SNIPPET if k in current}
     snippet["description"] = _clip_description(description)
     youtube.videos().update(part="snippet", body={"id": video_id, "snippet": snippet}).execute()
+
+
+def get_description(video_id: str) -> str:
+    """The video's current description ("" when it has none)."""
+    youtube = get_youtube_service()
+    return _get_video(youtube, video_id, "snippet").get("snippet", {}).get("description", "")
