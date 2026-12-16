@@ -59,6 +59,45 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(dst.read_bytes()[:3], b"ID3")
         self.assertEqual(dst.read_bytes()[3], 3)  # ID3v2.3
 
+    def test_jpeg_cover_is_embedded_byte_for_byte(self):
+        calls = []
+        real = subprocess.run
+
+        def spy(cmd, *a, **k):
+            calls.append(cmd)
+            return real(cmd, *a, **k)
+
+        dst = self.tmp / "copy.mp3"
+        with mock.patch.object(media.subprocess, "run", spy):
+            media.to_podcast_mp3(self.src, dst, "T", self.cover)
+        convert = next(c for c in calls if "loudnorm=I=-16:TP=-1.5:LRA=11" in c)
+        self.assertEqual(convert[convert.index("-c:v") + 1], "copy")
+        extracted = self.tmp / "extracted.jpg"
+        subprocess.run(
+            [FFMPEG, "-v", "error", "-y", "-i", str(dst), "-map", "0:v:0", "-c", "copy", str(extracted)],
+            check=True,
+        )
+        self.assertEqual(extracted.read_bytes(), self.cover.read_bytes())
+
+    def test_png_cover_is_transcoded_to_jpeg(self):
+        png = self.tmp / "cover.png"
+        Image.new("RGB", (400, 400), (20, 30, 70)).save(png)
+        dst = self.tmp / "png.mp3"
+        media.to_podcast_mp3(self.src, dst, "T", png)
+        video = next(s for s in probe(dst)["streams"] if s["codec_type"] == "video")
+        self.assertEqual(video["codec_name"], "mjpeg")
+
+    def test_paths_with_spaces(self):
+        d = self.tmp / "dir with space"
+        d.mkdir()
+        src, cover = d / "my episode.m4a", d / "my cover.jpg"
+        shutil.copy(self.src, src)
+        shutil.copy(self.cover, cover)
+        dst = d / "out dir" / "final ep.mp3"
+        size, duration = media.to_podcast_mp3(src, dst, "T", cover)
+        self.assertEqual(size, dst.stat().st_size)
+        self.assertAlmostEqual(duration, 5, delta=1)
+
     def test_converts_without_cover(self):
         dst = self.tmp / "nocover.mp3"
         size, duration = media.to_podcast_mp3(self.src, dst, "No Art", None)

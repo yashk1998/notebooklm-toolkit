@@ -39,6 +39,14 @@ def _run(cmd: list[str], what: str) -> str:
     return proc.stdout
 
 
+def _is_jpeg(path: Path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(3) == b"\xff\xd8\xff"
+    except OSError:
+        return False
+
+
 def _duration_seconds(path: Path) -> int:
     out = _run(
         [_tool("ffprobe"), "-v", "error", "-show_entries", "format=duration",
@@ -76,8 +84,11 @@ def to_podcast_mp3(src: Path, dst: Path, title: str, artwork: Path | None) -> tu
         "-c:a", "libmp3lame", "-b:a", BITRATE,
     ]
     if artwork is not None:
+        # A JPEG is embedded byte-for-byte (no second lossy generation, no size inflation);
+        # anything else is transcoded to JPEG.
+        video = ["-c:v", "copy"] if _is_jpeg(Path(artwork)) else ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p"]
         cmd += [
-            "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p",
+            *video,
             "-disposition:v", "attached_pic",
             "-metadata:s:v", "title=Album cover",
             "-metadata:s:v", "comment=Cover (front)",

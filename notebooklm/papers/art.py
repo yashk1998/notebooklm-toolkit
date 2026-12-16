@@ -29,6 +29,14 @@ ACCENTS = {"amber": (255, 181, 71), "teal": (45, 212, 191), "coral": (255, 122, 
 TAGLINE = "AI research, explained in full"
 BADGE_LABEL = "PAPER TO PRACTICE"
 EPISODE_ART_MAX_BYTES = 512 * 1024
+# Episode-art fallbacks: JPEG qualities tried per softness level, then increasingly
+# softened infographic content (detail removed, canvas size unchanged).
+_QUALITIES = (90, 82, 74, 66, 58, 50, 42)
+_SOFTEN = (1, 2, 3, 4, 6, 8)
+
+
+class ArtError(RuntimeError):
+    """The art cannot be rendered within its constraints."""
 
 
 def font(index, size):
@@ -217,12 +225,30 @@ def _cover_motif(accent) -> Image.Image:
     return layer.crop(layer.getbbox())
 
 
-def _panel(infographic: Path, max_w: int, max_h: int, accent, radius: int, border: int, blur: int) -> Image.Image:
-    """The infographic, contained (never cropped) in max_w x max_h, rounded, accent-framed, shadowed."""
-    src = Image.open(infographic).convert("RGB")
+def _flatten(im: Image.Image) -> Image.Image:
+    """RGB copy; transparent areas become the paper colour, not black."""
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        base = Image.new("RGBA", rgba.size, PAPER + (255,))
+        base.alpha_composite(rgba)
+        return base.convert("RGB")
+    return im.convert("RGB")
+
+
+def _panel(
+    infographic: Path, max_w: int, max_h: int, accent, radius: int, border: int, blur: int, soften: int = 1
+) -> Image.Image:
+    """The infographic, contained (never cropped) in max_w x max_h, rounded, accent-framed, shadowed.
+
+    ``soften`` > 1 drops fine detail (down- then up-scale) so the JPEG compresses smaller.
+    """
+    with Image.open(infographic) as im:
+        src = _flatten(im)
     scale = min(max_w / src.width, max_h / src.height)
     w, h = max(1, round(src.width * scale)), max(1, round(src.height * scale))
     src = src.resize((w, h), Image.LANCZOS)
+    if soften > 1:
+        src = src.resize((max(1, w // soften), max(1, h // soften)), Image.LANCZOS).resize((w, h), Image.BICUBIC)
     pad = blur * 3
     panel = Image.new("RGBA", (w + 2 * pad, h + 2 * pad), (0, 0, 0, 0))
     shadow = Image.new("RGBA", panel.size, (0, 0, 0, 0))
@@ -296,17 +322,16 @@ def _hook_block(d, hook, accent, left, top, max_width, start, min_size, max_line
     return y
 
 
-def _save_jpeg(img: Image.Image, out: Path, max_bytes: int | None = None, quality: int = 90) -> Path:
+def _jpeg_bytes(img: Image.Image, quality: int, progressive: bool) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=quality, optimize=True, progressive=progressive, subsampling=2)  # 4:2:0
+    return buf.getvalue()
+
+
+def _save_jpeg(img: Image.Image, out: Path, progressive: bool = True) -> Path:
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    rgb = img.convert("RGB")
-    while True:
-        buf = io.BytesIO()
-        rgb.save(buf, "JPEG", quality=quality, optimize=True, progressive=True)
-        if max_bytes is None or buf.tell() <= max_bytes or quality <= 40:
-            break
-        quality -= 5
-    out.write_bytes(buf.getvalue())
+    out.write_bytes(_jpeg_bytes(img.convert("RGB"), 90, progressive))
     return out
 
 
@@ -315,13 +340,7 @@ def _save_jpeg(img: Image.Image, out: Path, max_bytes: int | None = None, qualit
 # --------------------------------------------------------------------------
 
 
-def render_episode_art(infographic: Path | None, hook: str, accent: str, out: Path) -> Path:
-    """3000x3000 episode cover in the podcast-cover style, <= 512 KB JPEG.
-
-    Top: the infographic inset as a landscape panel (or the paper->network motif
-    when there is none). Below: the hook, then the show tagline.
-    """
-    acc = ACCENTS[accent]
+def _episode_image(infographic: Path | None, hook: str, acc, soften: int) -> Image.Image:
     size, margin = 3000, 230
     img = _canvas(size, size, 120, 4)
     d = ImageDraw.Draw(img)
@@ -329,15 +348,39 @@ def render_episode_art(infographic: Path | None, hook: str, accent: str, out: Pa
 
     visual = _visual(
         infographic, acc, size - 2 * margin + 120, 1350, 1.0,
-        radius=56, border=10, blur=40,
+        radius=56, border=10, blur=40, soften=soften,
     )
-    vx = (size - visual.width) // 2
-    img.alpha_composite(visual, (vx, 300 + (1400 - visual.height) // 2))
+    img.alpha_composite(visual, ((size - visual.width) // 2, 300 + (1400 - visual.height) // 2))
 
     d = ImageDraw.Draw(img)
     _hook_block(d, hook, acc, margin, 1840, size - 2 * margin, 400, 200, 2)
     d.text((margin + 10, 2800), TAGLINE, font=font(DEMI, 110), fill=MUTED)
-    return _save_jpeg(img, out, max_bytes=EPISODE_ART_MAX_BYTES)
+    return img.convert("RGB")
+
+
+def render_episode_art(infographic: Path | None, hook: str, accent: str, out: Path) -> Path:
+    """3000x3000 episode cover in the podcast-cover style, always <= 512 KB (baseline 4:2:0 JPEG).
+
+    Top: the infographic inset as a landscape panel (or the paper->network motif
+    when there is none). Below: the hook, then the show tagline. If the infographic is
+    too detailed to fit the budget at JPEG quality 42, its detail is progressively
+    softened (canvas stays 3000x3000); raises ArtError if nothing fits.
+    """
+    acc = ACCENTS[accent]
+    out = Path(out)
+    levels = _SOFTEN if infographic is not None else _SOFTEN[:1]
+    for soften in levels:
+        img = _episode_image(infographic, hook, acc, soften)
+        for quality in _QUALITIES:
+            data = _jpeg_bytes(img, quality, progressive=False)
+            if len(data) <= EPISODE_ART_MAX_BYTES:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(data)
+                return out
+    raise ArtError(
+        f"episode art cannot fit {EPISODE_ART_MAX_BYTES} bytes even at JPEG quality "
+        f"{_QUALITIES[-1]} with the infographic softened {levels[-1]}x ({len(data)} bytes)"
+    )
 
 
 def render_blog_header(infographic: Path | None, hook: str, accent: str, out: Path) -> Path:

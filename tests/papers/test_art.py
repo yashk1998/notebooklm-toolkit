@@ -1,5 +1,7 @@
+import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw
@@ -17,6 +19,13 @@ def make_infographic(path: Path) -> Path:
     for i in range(12):
         d.rectangle((120 + i * 200, 200, 260 + i * 200, 1300 - i * 50), fill=(40 + i * 15, 90, 160))
     d.text((2400, 1480), "Gemini Notebook", fill=(120, 120, 120))
+    img.save(path)
+    return path
+
+
+def make_noisy_infographic(path: Path) -> Path:
+    """High-entropy 2720x1530 image: incompressible at any sane JPEG quality."""
+    img = Image.frombytes("RGB", (2720, 1530), os.urandom(2720 * 1530 * 3))
     img.save(path)
     return path
 
@@ -50,6 +59,37 @@ class ArtTests(unittest.TestCase):
                 im = Image.open(out)
                 self.assertEqual((im.size, im.mode, im.format), ((3000, 3000), "RGB", "JPEG"))
                 self.assertLessEqual(out.stat().st_size, 512 * 1024)
+
+    def test_dense_infographic_still_fits_budget(self):
+        noisy = make_noisy_infographic(self.tmp / "noisy.png")
+        out = art.render_episode_art(noisy, HOOK, "amber", self.tmp / "dense.jpg")
+        self.assertLessEqual(out.stat().st_size, 512 * 1024)
+        im = Image.open(out)
+        self.assertEqual((im.size, im.mode, im.format), ((3000, 3000), "RGB", "JPEG"))
+        self.assertFalse(im.info.get("progressive") or im.info.get("progression"))  # baseline
+
+    def test_episode_art_raises_rather_than_exceed_budget(self):
+        noisy = make_noisy_infographic(self.tmp / "noisy.png")
+        with mock.patch.object(art, "EPISODE_ART_MAX_BYTES", 1000):
+            with self.assertRaises(art.ArtError):
+                art.render_episode_art(noisy, HOOK, "amber", self.tmp / "never.jpg")
+        self.assertFalse((self.tmp / "never.jpg").exists())
+
+    def test_transparent_png_infographic_is_flattened_onto_paper(self):
+        rgba = self.tmp / "t.png"
+        Image.new("RGBA", (2720, 1530), (0, 0, 0, 0)).save(rgba)
+        out = art.render_blog_header(rgba, HOOK, "teal", self.tmp / "t.jpg")
+        px = Image.open(out).getpixel((1000, 300))  # inside the panel
+        self.assertGreater(min(px), 200)  # paper, not black
+
+    def test_paths_with_spaces(self):
+        d = self.tmp / "dir with space"
+        d.mkdir()
+        info = make_infographic(d / "my info.png")
+        for fn in (art.render_episode_art, art.render_blog_header):
+            out = fn(info, HOOK, "amber", d / "out dir" / f"{fn.__name__} art.jpg")
+            self.assertTrue(out.exists())
+        art.render_thumbnail(HOOK, "sub", "amber", d / "out dir" / "t n.jpg")
 
     def test_blog_header_size(self):
         for info in (self.info, None):
