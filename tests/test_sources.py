@@ -274,6 +274,26 @@ class SourceTests(unittest.TestCase):
             ["Fast Research", "Deep Research", "Submit", "Import"],
         )
 
+    @patch("notebooklm.sources.time.time")
+    @patch("notebooklm.sources.time.sleep")
+    @patch("notebooklm.sources._click_strategies")
+    def test_legacy_ui_without_the_box_falls_back_in_bounded_time(self, click, sleep, clock):
+        # No research box at all (legacy UI): after RESEARCH_BOX_WAIT_SECONDS the
+        # legacy "Discover sources" button path runs, without spinning forever.
+        click.side_effect = RuntimeError("legacy path reached")
+        ticks = iter(range(0, 1000))
+        clock.side_effect = lambda: next(ticks)
+        page = FakeResearchPage()
+        page.elements = [el for el in page.elements if el.role != "textbox"]
+
+        with patch("notebooklm.sources.RESEARCH_BOX_WAIT_SECONDS", 3):
+            with self.assertRaisesRegex(RuntimeError, "legacy path reached"):
+                discover_sources(page, "A topic")
+
+        self.assertEqual(click.call_args.args[1], "Discover sources")
+        self.assertLessEqual(sleep.call_count, 4)
+        self.assertEqual(page.typed, [])
+
     def test_paper_research_timeout_covers_a_deep_run(self):
         # Deep Research took ~261 s live; the 180 s default would cut it off.
         self.assertGreaterEqual(PAPER_RESEARCH_TIMEOUT_SECONDS, 600)
