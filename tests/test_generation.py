@@ -8,6 +8,8 @@ from notebooklm.generation import (
     INFOGRAPHIC_PROMPT_MAX_CHARS,
     OVERVIEW_STATUS_JS,
     _choose_length,
+    _confirm_dialog,
+    _only_deferred,
     overview_status,
     trigger_audio_overview,
     trigger_infographic,
@@ -46,8 +48,58 @@ class GenerationTests(unittest.TestCase):
     def test_trigger_video_overview_targets_video_section(self, trigger):
         trigger_video_overview("page", focus_prompt="Focus on benchmarks")
         trigger.assert_called_once_with(
-            "page", "Video Overview", "Focus on benchmarks", None, "Explainer"
+            "page", "Video Overview", "Focus on benchmarks", None, "Explainer",
+            fallback_format=None,
         )
+
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation._confirm_dialog")
+    @patch("notebooklm.generation._choose_length")
+    @patch("notebooklm.generation._choose_format")
+    @patch("notebooklm.generation._only_deferred", return_value=True)
+    @patch("notebooklm.generation._open_customize_dialog", return_value="dialog")
+    @patch("notebooklm.generation.overview_status")
+    def test_video_falls_back_when_the_format_would_only_generate_later(
+        self, status, _open, _deferred, choose, _length, confirm, _wait
+    ):
+        # Live 2026-12-16: Cinematic offered only "Generate later" (in a few hours).
+        status.return_value = _status()
+        used = trigger_video_overview(
+            "page", focus_prompt="Focus", video_format="Cinematic", fallback_format="Explainer"
+        )
+        self.assertEqual(used, "Explainer")
+        self.assertEqual(
+            [c.args[2] for c in choose.call_args_list], ["Cinematic", "Explainer"]
+        )
+        confirm.assert_called_once_with("dialog", "Video Overview", "Focus")
+
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation._confirm_dialog")
+    @patch("notebooklm.generation._choose_length")
+    @patch("notebooklm.generation._choose_format")
+    @patch("notebooklm.generation._only_deferred", return_value=False)
+    @patch("notebooklm.generation._open_customize_dialog", return_value="dialog")
+    @patch("notebooklm.generation.overview_status")
+    def test_video_keeps_its_format_when_it_generates_now(
+        self, status, _open, _deferred, choose, _length, confirm, _wait
+    ):
+        status.return_value = _status()
+        used = trigger_video_overview(
+            "page", video_format="Cinematic", fallback_format="Explainer"
+        )
+        self.assertEqual(used, "Cinematic")
+        self.assertEqual([c.args[2] for c in choose.call_args_list], ["Cinematic"])
+
+    def test_only_deferred_reads_the_dialog_buttons(self):
+        self.assertTrue(_only_deferred(ButtonDialog(["Generate later"])))
+        self.assertFalse(_only_deferred(ButtonDialog(["Generate"])))
+        self.assertFalse(_only_deferred(ButtonDialog(["Generate later", "Generate"])))
+
+    def test_confirm_never_clicks_generate_later(self):
+        dialog = ButtonDialog(["Generate later"], submit="Generate later")
+        with self.assertRaisesRegex(RuntimeError, "Could not confirm"):
+            _confirm_dialog(dialog, "Video Overview", None)
+        self.assertEqual(dialog.clicked, [])
 
     @patch("notebooklm.generation._trigger_overview")
     def test_trigger_audio_overview_targets_audio_section(self, trigger):
@@ -242,6 +294,21 @@ class FakeLocator:
 
     def nth(self, index):
         return self.items[index]
+
+
+class ButtonDialog:
+    """A customize dialog reduced to its buttons (and an optional submit button)."""
+
+    def __init__(self, names, submit=None):
+        self.clicked = []
+        self.buttons = [FakeElement(n, self.clicked.append) for n in names]
+        self.submit = [FakeElement(submit, self.clicked.append)] if submit else []
+
+    def get_by_role(self, role, name=None):
+        return FakeLocator([b for b in self.buttons if name.search(b.text)])
+
+    def locator(self, selector):
+        return FakeLocator(self.submit if "submit" in selector else [])
 
 
 class FakeKeyboard:

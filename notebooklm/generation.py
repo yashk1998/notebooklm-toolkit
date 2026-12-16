@@ -295,6 +295,18 @@ def _choose_length(dialog, section: str, overview_length: Optional[str]) -> None
     )
 
 
+CONFIRM_NAME = re.compile(r"^(generate( now)?|create|start)( overview)?$", re.I)
+# Live 2026-12-16: on this account Cinematic video reads "This content will generate
+# in a few hours. Or, upgrade to get it sooner." and offers only "Generate later".
+DEFERRED_NAME = re.compile(r"^\s*generate later\s*$", re.I)
+
+
+def _only_deferred(dialog) -> bool:
+    """True when the dialog offers "Generate later" and no immediate Generate."""
+    later = _first_visible(dialog.get_by_role("button", name=DEFERRED_NAME))
+    return later is not None and _first_visible(dialog.get_by_role("button", name=CONFIRM_NAME)) is None
+
+
 def _confirm_dialog(dialog, section: str, focus_prompt: Optional[str]) -> None:
     if focus_prompt:
         fields = dialog.locator(
@@ -328,14 +340,11 @@ def _confirm_dialog(dialog, section: str, focus_prompt: Optional[str]) -> None:
             focus.fill(focus_prompt)
         print(f"  Added focus prompt for {section}.")
 
-    confirm = _first_visible(
-        dialog.get_by_role(
-            "button",
-            name=re.compile(r"^(generate( now)?|create|start)( overview)?$", re.I),
-        )
-    )
+    confirm = _first_visible(dialog.get_by_role("button", name=CONFIRM_NAME))
     if confirm is None:
         confirm = _first_visible(dialog.locator("button[type='submit']"))
+        if confirm is not None and DEFERRED_NAME.match(confirm.inner_text() or ""):
+            confirm = None  # never queue a deferred generation by accident
     if confirm is None:
         raise RuntimeError(f"Could not confirm {section} generation dialog.")
     confirm.click(timeout=5000)
@@ -349,20 +358,38 @@ def _trigger_overview(
     screenshot_dir: Optional[Path],
     overview_format: Optional[str] = None,
     overview_length: Optional[str] = None,
-) -> None:
+    fallback_format: Optional[str] = None,
+) -> Optional[str]:
+    """Open the section's dialog, set it up and confirm; returns the format used.
+
+    When ``overview_format`` would only "Generate later" and ``fallback_format`` is
+    given, the fallback is chosen instead. Returns None when nothing was triggered
+    because the overview already exists or is generating.
+    """
     try:
         _wait_for_studio(page, timeout_seconds=15)
         status = overview_status(page).get(section.split()[0].lower(), {})
         if status.get("playable") or status.get("ready") or status.get("generating"):
             print(f"  {section} already exists or is generating; skipping trigger.")
-            return
+            return None
 
         dialog = _open_customize_dialog(page, section)
         if dialog is not None:
             _choose_format(dialog, section, overview_format)
+            used = overview_format
+            if (
+                fallback_format
+                and overview_format
+                and fallback_format.lower() != overview_format.lower()
+                and _only_deferred(dialog)
+            ):
+                print(f"  {section} format {overview_format} would only generate later "
+                      f"(in a few hours); using {fallback_format} instead.")
+                _choose_format(dialog, section, fallback_format)
+                used = fallback_format
             _choose_length(dialog, section, overview_length)
             _confirm_dialog(dialog, section, focus_prompt)
-            return
+            return used
 
         generate = _section_generate_button(page, section)
         if generate is None:
@@ -374,9 +401,10 @@ def _trigger_overview(
         dialog = _first_visible(dialogs)
         if dialog is None:
             print(f"  Triggered {section} generation.")
-            return
+            return overview_format
 
         _confirm_dialog(dialog, section, focus_prompt)
+        return overview_format
     except Exception:
         _save_failure_screenshot(page, screenshot_dir, section)
         raise
@@ -387,14 +415,20 @@ def trigger_video_overview(
     focus_prompt: Optional[str] = None,
     screenshot_dir: Optional[Path] = None,
     video_format: Optional[str] = "Explainer",
-) -> None:
+    fallback_format: Optional[str] = None,
+) -> Optional[str]:
     """Trigger Video Overview generation in an open notebook page.
 
     ``video_format`` is one of the dialog's formats: Explainer (structured,
     16:9), Cinematic (richer, 16:9) or Short (vertical 9:16). None keeps
-    NotebookLM's default.
+    NotebookLM's default. ``fallback_format`` is used instead when the chosen
+    format would only "Generate later". Returns the format used (None when an
+    existing or generating video made the trigger a no-op).
     """
-    _trigger_overview(page, "Video Overview", focus_prompt, screenshot_dir, video_format)
+    return _trigger_overview(
+        page, "Video Overview", focus_prompt, screenshot_dir, video_format,
+        fallback_format=fallback_format,
+    )
 
 
 def trigger_audio_overview(
