@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ from unittest import mock
 from notebooklm.papers import feed
 from notebooklm.papers.brief import DISCLOSURE, Brief, Source
 from notebooklm.papers.feed import (
+    podcast_guid,
     FEED_URL,
     SHOW,
     build_feed,
@@ -131,12 +134,88 @@ class BuildFeedTests(FeedTestCase):
 
     def test_podcast_guid_and_locked(self):
         ch = parse(build_feed([make_ep()], NOW)).find("channel")
-        expected = str(uuid.uuid5(uuid.NAMESPACE_URL, FEED_URL))
+        expected = "971a6d7d-ba15-55fe-9cba-de00866774c3"  # permanent once Spotify ingests the feed
         self.assertEqual(ch.findtext("podcast:guid", namespaces=NS), expected)
         self.assertEqual(SHOW["podcast_guid"], expected)
+        ns = uuid.UUID("ead4c236-bf58-58c6-a2c6-a6b28d128cb6")
+        self.assertEqual(
+            expected,
+            str(
+                uuid.uuid5(
+                    ns, "ghoststorageindia.blob.core.windows.net/podcast/feed.xml"
+                )
+            ),
+        )
+
+    def test_podcast_locked(self):
+        ch = parse(build_feed([make_ep()], NOW)).find("channel")
         locked = ch.find("podcast:locked", NS)
         self.assertEqual(locked.text, "yes")
         self.assertEqual(locked.get("owner"), "yash.khivasara@gmail.com")
+
+    def test_podcast_guid_strips_scheme_and_trailing_slashes(self):
+        want = podcast_guid("https://example.com/feed.xml")
+        self.assertEqual(podcast_guid("http://example.com/feed.xml/"), want)
+        self.assertEqual(podcast_guid("https://example.com/feed.xml///"), want)
+        self.assertEqual(
+            want,
+            str(
+                uuid.uuid5(
+                    uuid.UUID("ead4c236-bf58-58c6-a2c6-a6b28d128cb6"),
+                    "example.com/feed.xml",
+                )
+            ),
+        )
+
+    def test_podcast_guid_ignores_public_base_env(self):
+        with mock.patch.dict(
+            "os.environ", {"PODCAST_PUBLIC_BASE_URL": "https://cdn.example.com/podcast"}
+        ):
+            ch = parse(build_feed([make_ep()], NOW)).find("channel")
+        self.assertEqual(
+            ch.findtext("podcast:guid", namespaces=NS),
+            "971a6d7d-ba15-55fe-9cba-de00866774c3",
+        )
+
+    def test_blank_spotify_url_counts_as_unset(self):
+        with mock.patch.dict(
+            "os.environ",
+            {"SPOTIFY_SHOW_URL": "   ", "GHOST_URL": "https://blog.example.com"},
+        ):
+            out = build_feed([make_ep()], NOW)
+        self.assertNotIn("Follow on Spotify", items(out)[0].findtext("description"))
+        self.assertEqual(
+            parse(out).findtext("channel/link"), "https://blog.example.com"
+        )
+
+    def test_spotify_url_is_stripped(self):
+        with mock.patch.dict(
+            "os.environ", {"SPOTIFY_SHOW_URL": "  https://open.spotify.com/show/abc \n"}
+        ):
+            out = build_feed([make_ep()], NOW)
+        self.assertIn(
+            'href="https://open.spotify.com/show/abc"',
+            items(out)[0].findtext("description"),
+        )
+        self.assertEqual(
+            parse(out).findtext("channel/link"), "https://open.spotify.com/show/abc"
+        )
+
+    def test_unusable_brief_warns_with_slug(self):
+        bad = self.tmp / "bad.json"
+        bad.write_text("{not json")
+        for path in (str(self.tmp / "nope.json"), str(bad)):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                build_feed([make_ep(brief_path=path)], NOW)
+            self.assertIn("2026-12-22-some-paper", err.getvalue())
+            self.assertIn("warning", err.getvalue())
+
+    def test_no_warning_without_brief_path_or_with_good_brief(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            build_feed([make_ep(), make_ep("b", brief_path=self.brief_path())], NOW)
+        self.assertEqual(err.getvalue(), "")
 
     def test_future_slot_and_non_public_statuses_are_excluded(self):
         eps = [

@@ -11,6 +11,7 @@ feed makes episodes public: callers need an approval first.
 import html
 import os
 import re
+import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -32,9 +33,23 @@ ET.register_namespace("podcast", NS_PODCAST)
 ET.register_namespace("atom", NS_ATOM)
 
 FEED_BLOB = "feed.xml"
-# The podcast:guid derives from the canonical feed URL and must never change, so it does not
-# follow PODCAST_PUBLIC_BASE_URL.
+# The podcast:guid derives from the canonical feed URL and must never change (Spotify keeps it
+# for good), so it does not follow PODCAST_PUBLIC_BASE_URL.
 FEED_URL = f"{DEFAULT_PUBLIC_BASE}/{FEED_BLOB}"
+# Podcasting 2.0: UUIDv5 in this fixed namespace over the feed URL with the scheme and trailing
+# slashes removed.
+PODCAST_GUID_NAMESPACE = uuid.UUID("ead4c236-bf58-58c6-a2c6-a6b28d128cb6")
+
+
+def podcast_guid(feed_url: str) -> str:
+    return str(
+        uuid.uuid5(
+            PODCAST_GUID_NAMESPACE,
+            re.sub(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", "", feed_url).rstrip("/"),
+        )
+    )
+
+
 FEED_CONTENT_TYPE = "application/rss+xml; charset=utf-8"
 FEED_CACHE_CONTROL = "public, max-age=300"
 PUBLIC_STATUSES = ("approved", "published")
@@ -58,7 +73,7 @@ SHOW = {
     "explicit": "false",
     "image_url": public_url("show/cover.jpg"),
     "feed_url": FEED_URL,
-    "podcast_guid": str(uuid.uuid5(uuid.NAMESPACE_URL, FEED_URL)),
+    "podcast_guid": podcast_guid(FEED_URL),
 }
 
 # Characters XML 1.0 cannot carry at all (ElementTree would happily write them).
@@ -67,6 +82,11 @@ _INVALID_XML = re.compile("[^\u0009\u000a\u000d -퟿-�\U00010000-\U0010ffff
 
 class FeedError(RuntimeError):
     """The feed is invalid or empty and was not published."""
+
+
+def _env(name: str) -> str:
+    """Environment value with surrounding whitespace removed; blank counts as unset."""
+    return os.getenv(name, "").strip()
 
 
 def _clean(text: str) -> str:
@@ -105,7 +125,12 @@ def _load_brief(ep: EpisodeState) -> Brief | None:
         return Brief.model_validate_json(
             Path(ep.brief_path).read_text(encoding="utf-8")
         )
-    except (OSError, ValueError):  # missing, unreadable, or not a valid brief
+    except (OSError, ValueError) as exc:  # missing, unreadable, or not a valid brief
+        print(
+            f"warning: feed: brief for episode {ep.slug!r} unusable ({ep.brief_path}: {exc}); "
+            "using the paper title as its description",
+            file=sys.stderr,
+        )
         return None
 
 
@@ -135,7 +160,7 @@ def _item_description(ep: EpisodeState, brief: Brief | None) -> str:
         parts.append(_link("Watch on YouTube", f"https://youtu.be/{ep.video_id}"))
     if _is_https(ep.blog_url):
         parts.append(_link("Read the write-up", ep.blog_url))
-    spotify = os.getenv("SPOTIFY_SHOW_URL", "").strip()
+    spotify = _env("SPOTIFY_SHOW_URL")
     if _is_https(spotify):
         parts.append(_link("Follow on Spotify", spotify))
     if brief:
@@ -201,9 +226,9 @@ def build_feed(episodes: list[EpisodeState], now: datetime) -> str:
     rss = ET.Element("rss", {"version": "2.0"})
     channel = ET.SubElement(rss, "channel")
     cover = public_url("show/cover.jpg")
-    link = os.getenv("SPOTIFY_SHOW_URL") or os.getenv("GHOST_URL") or public_url("")
+    link = _env("SPOTIFY_SHOW_URL") or _env("GHOST_URL") or public_url("")
     _sub(channel, "title", SHOW["title"])
-    _sub(channel, "link", link.strip())
+    _sub(channel, "link", link)
     _sub(channel, "description", SHOW["description"])
     _sub(channel, "language", SHOW["language"])
     _sub(
@@ -216,7 +241,7 @@ def build_feed(episodes: list[EpisodeState], now: datetime) -> str:
     image = ET.SubElement(channel, "image")
     _sub(image, "url", cover)
     _sub(image, "title", SHOW["title"])
-    _sub(image, "link", link.strip())
+    _sub(image, "link", link)
     _sub(channel, _q(NS_ITUNES, "author"), SHOW["author"])
     _sub(channel, _q(NS_ITUNES, "summary"), SHOW["description"])
     _sub(channel, _q(NS_ITUNES, "image"), href=cover)
