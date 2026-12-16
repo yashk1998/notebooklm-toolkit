@@ -44,9 +44,32 @@ def overview_status(page) -> dict:
     """Return ready, generating, and failure state for each Studio section.
 
     Video and audio count ``playable`` rows; the infographic is an image with no
-    Play button, so it counts ``ready`` rows instead.
+    Play button, so it counts ``ready`` rows instead. ``failed_rows`` counts the
+    Studio rows that read as failed (``failed`` may also come from a status line).
     """
     return page.evaluate(OVERVIEW_STATUS_JS)
+
+
+def failed_kinds(status: dict, kinds, retried=(), baseline: dict | None = None) -> list[str]:
+    """The ``kinds`` that ``status`` (from ``overview_status``) reports as failed.
+
+    A failed Studio row stays on the page after a retry, so for a kind in ``retried`` the
+    failure counts only when nothing of that kind is playable/ready or generating, or when
+    its ``failed_rows`` rose above ``baseline[kind]`` (the count recorded at the retry).
+    """
+    out = []
+    for kind in kinds:
+        entry = status.get(kind) or {}
+        if not entry.get("failed"):
+            continue
+        if kind in retried:
+            alive = int(entry.get("playable", entry.get("ready", 0)) or 0) > 0 or bool(entry.get("generating"))
+            rose = (baseline is not None and kind in baseline
+                    and int(entry.get("failed_rows", 0) or 0) > int(baseline[kind]))
+            if alive and not rose:
+                continue
+        out.append(kind)
+    return out
 
 
 # Studio lists finished items as <artifact-library-item> rows such as
@@ -103,9 +126,9 @@ OVERVIEW_STATUS_JS = """
         return node;
     };
     const result = {
-        video: {playable: 0, failed: false, generating: false},
-        audio: {playable: 0, failed: false, generating: false},
-        infographic: {ready: 0, generating: false, failed: false},
+        video: {playable: 0, failed: false, generating: false, failed_rows: 0},
+        audio: {playable: 0, failed: false, generating: false, failed_rows: 0},
+        infographic: {ready: 0, generating: false, failed: false, failed_rows: 0},
     };
     for (const button of document.querySelectorAll('button,[role="button"]')) {
         if (!visible(button)) continue;
@@ -125,13 +148,13 @@ OVERVIEW_STATUS_JS = """
         const text = (row.innerText || '').toLowerCase();
         const failed = rowFailed(row);
         if (isInfographicRow(row)) {
-            if (failed) result.infographic.failed = true;
+            if (failed) { result.infographic.failed = true; result.infographic.failed_rows += 1; }
             else if (infographicGenerating(row)) result.infographic.generating = true;
             else result.infographic.ready += 1;
             continue;
         }
         const kind = kindOf(text);
-        if (kind && failed) result[kind].failed = true;
+        if (kind && failed) { result[kind].failed = true; result[kind].failed_rows += 1; }
     }
     return result;
 }
@@ -519,8 +542,16 @@ def wait_for_overviews(
     poll_seconds: int = 60,
     headless: bool = True,
     min_infographic: int = 0,
+    retried=(),
+    failed_baseline: dict | None = None,
 ) -> bool:
-    """Poll until the required Video/Audio Overviews are playable and Infographics ready."""
+    """Poll until the required Video/Audio Overviews are playable and Infographics ready.
+
+    Counts are checked before failures, so a stale failed row next to a finished item does
+    not stop the wait. Returns False on timeout or when a required kind failed; for kinds
+    in ``retried`` a failure counts only as ``failed_kinds`` describes (``failed_baseline``
+    holds each retried kind's failed-row count at the retry).
+    """
     if min_video < 0 or min_audio < 0 or min_infographic < 0:
         raise ValueError("Overview minimums cannot be negative.")
     deadline = time.time() + timeout_seconds
@@ -559,16 +590,6 @@ def wait_for_overviews(
                 video = status.get("video", {})
                 audio = status.get("audio", {})
                 infographic = status.get("infographic", {})
-                if min_video and video.get("failed"):
-                    print("  Video Overview generation failed; NotebookLM says to try again.")
-                    return False
-                if min_audio and audio.get("failed"):
-                    print("  Audio Overview generation failed; NotebookLM says to try again.")
-                    return False
-                if min_infographic and infographic.get("failed"):
-                    print("  Infographic generation failed; NotebookLM says to try again.")
-                    return False
-
                 video_count = int(video.get("playable", 0))
                 audio_count = int(audio.get("playable", 0))
                 infographic_count = int(infographic.get("ready", 0))
@@ -584,6 +605,15 @@ def wait_for_overviews(
                 ):
                     print(f"  Overview generation complete: {counts}.")
                     return True
+                required = [kind for kind, wanted in (("video", min_video), ("audio", min_audio),
+                                                      ("infographic", min_infographic)) if wanted]
+                failed = failed_kinds(status, required, retried, failed_baseline)
+                if failed:
+                    names = {"video": "Video Overview", "audio": "Audio Overview",
+                             "infographic": "Infographic"}
+                    for kind in failed:
+                        print(f"  {names[kind]} generation failed; NotebookLM says to try again.")
+                    return False
 
                 if time.time() >= deadline:
                     print(f"  Timed out waiting for overviews: {counts}.")

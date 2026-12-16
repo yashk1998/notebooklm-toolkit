@@ -624,6 +624,17 @@ def _record_video_format(ep: EpisodeState, b: Brief, kind: str, used) -> Brief:
     return b
 
 
+_BASELINE = "failed_rows_at_retry:"  # + kind: ``ep.failures`` key, failed Studio rows at the retry
+
+
+def _retried(ep: EpisodeState) -> list[str]:
+    return [k for k in KINDS if _done(ep, f"retry:{k}")]
+
+
+def _baseline(ep: EpisodeState) -> dict[str, int]:
+    return {k: ep.failures[_BASELINE + k] for k in KINDS if _BASELINE + k in ep.failures}
+
+
 def _wait(ep: EpisodeState, headless: bool) -> bool:
     return generation.wait_for_overviews(
         ep.notebook_url,
@@ -633,25 +644,33 @@ def _wait(ep: EpisodeState, headless: bool) -> bool:
         timeout_seconds=WAIT_TIMEOUT_SECONDS,
         poll_seconds=WAIT_POLL_SECONDS,
         headless=headless,
+        retried=_retried(ep),
+        failed_baseline=_baseline(ep),
     )
 
 
 def _failed_kinds(ep: EpisodeState, headless: bool) -> list[str]:
-    """Generations NotebookLM itself reports as failed."""
+    """Generations NotebookLM itself reports as failed.
+
+    After a retry the first failed row stays in Studio, so a retried kind counts as failed
+    only when ``generation.failed_kinds`` says so (nothing alive, or more failed rows).
+    """
     with _browser_page(headless) as page:
         _open(page, ep.notebook_url)
         status = generation.overview_status(page) or {}
-    return [k for k in KINDS if (status.get(k) or {}).get("failed")]
+    return generation.failed_kinds(status, KINDS, _retried(ep), _baseline(ep))
 
 
 def _stop(ep: EpisodeState, kinds: list[str]) -> None:
     ep.status = "failed"
     _save(ep)
+    rows = " and ".join(kinds)
     raise PipelineError(
         f"NotebookLM reports the {', '.join(kinds)} generation failed again after one retry, so "
         f"this episode is stopped and no further generations will be made. Check the notebook "
-        f"({ep.notebook_url}); to resume once it is sorted out, set status back to \"planned\" "
-        "in the episode state file."
+        f"({ep.notebook_url}). To resume once it is sorted out, first delete the failed {rows} "
+        "row(s) in Studio (a failed row stays on the page and would stop the episode again), "
+        "then set status back to \"planned\" in the episode state file."
     )
 
 
@@ -667,6 +686,10 @@ def _retry(ep: EpisodeState, kinds: list[str], headless: bool) -> None:
     d = _ep_dir(ep.slug)
     with _browser_page(headless) as page:
         _open(page, ep.notebook_url)
+        status = generation.overview_status(page) or {}
+        for kind in kinds:  # how many failed rows there are now, before the retry adds a row
+            ep.failures[_BASELINE + kind] = int((status.get(kind) or {}).get("failed_rows", 0) or 0)
+        _save(ep)
         for kind in kinds:
             print(f"  [{ep.slug}] NotebookLM reports the {kind} generation failed; retrying it once")
             used = _trigger(kind, page, b, d)

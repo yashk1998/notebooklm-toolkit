@@ -722,6 +722,33 @@ class RunWeekTests(unittest.TestCase):
             pipeline.run_week(NOW)  # a re-run never re-triggers a stopped episode
             self.assertEqual(h.calls["trigger_video_overview"], 3)
 
+    def test_a_failed_row_that_stays_does_not_stop_a_generating_retry(self):
+        with Harness(self) as h:
+            # the first video row failed; the retry is generating beside it (the failed row stays)
+            h.wait_results = [False, False]
+            h.overview = {"video": {"failed": True, "generating": True, "failed_rows": 1},
+                          "audio": {}, "infographic": {}}
+            with self.assertRaises(pipeline.PipelineError) as caught:
+                pipeline.run_week(NOW)
+            self.assertIn("not ready after the retry", str(caught.exception))
+            ep = load_episode(SLUG1)
+            self.assertEqual(ep.status, "planned")  # still waiting, not stopped
+            self.assertEqual(ep.failures.get("failed_rows_at_retry:video"), 1)
+            after_retry = h.args["wait_for_overviews"][1]
+            self.assertEqual(list(after_retry["retried"]), ["video"])
+            self.assertEqual(after_retry["failed_baseline"], {"video": 1})
+            pipeline.run_week(NOW)  # the retry finished: no new trigger, the episode stages
+            self.assertEqual(load_episode(SLUG1).status, "staged")
+            self.assertEqual(h.calls["trigger_video_overview"], 3)
+
+    def test_stop_says_to_delete_the_failed_row_before_a_reset(self):
+        with Harness(self) as h:
+            h.wait_results = [False, False]
+            h.overview = {"video": {"failed": True}, "audio": {}, "infographic": {}}
+            with self.assertRaises(pipeline.PipelineError) as caught:
+                pipeline.run_week(NOW)
+        self.assertIn("delete the failed video row", str(caught.exception))
+
     def test_wait_timeout_without_failure_retriggers_nothing(self):
         with Harness(self) as h:
             h.wait_results = [False]

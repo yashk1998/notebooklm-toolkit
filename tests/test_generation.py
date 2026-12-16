@@ -15,6 +15,7 @@ from notebooklm.generation import (
     trigger_audio_overview,
     trigger_infographic,
     trigger_video_overview,
+    failed_kinds,
     wait_for_overviews,
     wait_for_video_overview,
 )
@@ -208,7 +209,7 @@ class GenerationTests(unittest.TestCase):
         trigger.assert_not_called()
 
     def test_status_js_counts_infographic_rows(self):
-        self.assertIn("infographic: {ready: 0, generating: false, failed: false}", OVERVIEW_STATUS_JS)
+        self.assertIn("infographic: {ready: 0, generating: false, failed: false, failed_rows: 0}", OVERVIEW_STATUS_JS)
         self.assertIn("result.infographic.ready += 1", OVERVIEW_STATUS_JS)
         page = FakeEvaluatePage(_status(infographic={"ready": 1, "generating": False, "failed": False}))
         status = overview_status(page)
@@ -342,6 +343,75 @@ class GenerationTests(unittest.TestCase):
             )
         )
 
+    @patch("notebooklm.generation.time.sleep")
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.generation.sync_playwright")
+    @patch("notebooklm.generation.overview_status")
+    def test_wait_for_overviews_counts_before_failures(
+        self, status, playwright, launch, _studio, _sleep
+    ):
+        # A stale failed row next to a playable retry: the counts are met, so it is done.
+        playwright.return_value = FakePlaywrightManager()
+        launch.return_value = FakeContext()
+        status.return_value = _status(video={"playable": 1, "failed": True, "generating": False})
+        self.assertTrue(wait_for_overviews("https://notebooklm.google.com/notebook/id",
+                                           min_video=1, min_audio=0))
+
+    @patch("notebooklm.generation.time.sleep")
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.generation.sync_playwright")
+    @patch("notebooklm.generation.overview_status")
+    def test_wait_for_overviews_keeps_waiting_while_a_retry_generates_beside_the_failed_row(
+        self, status, playwright, launch, _studio, _sleep
+    ):
+        playwright.return_value = FakePlaywrightManager()
+        launch.return_value = FakeContext()
+        status.side_effect = [
+            _status(video={"playable": 0, "failed": True, "generating": True, "failed_rows": 1}),
+            _status(video={"playable": 1, "failed": True, "generating": False, "failed_rows": 1}),
+        ]
+        self.assertTrue(wait_for_overviews("https://notebooklm.google.com/notebook/id",
+                                           min_video=1, min_audio=0, poll_seconds=1,
+                                           retried=("video",), failed_baseline={"video": 1}))
+        self.assertEqual(status.call_count, 2)
+
+    @patch("notebooklm.generation.time.sleep")
+    @patch("notebooklm.generation._wait_for_studio")
+    @patch("notebooklm.generation.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.generation.sync_playwright")
+    @patch("notebooklm.generation.overview_status")
+    def test_wait_for_overviews_stops_when_the_retry_failed_too(
+        self, status, playwright, launch, _studio, _sleep
+    ):
+        playwright.return_value = FakePlaywrightManager()
+        launch.return_value = FakeContext()
+        status.return_value = _status(
+            video={"playable": 0, "failed": True, "generating": False, "failed_rows": 2})
+        self.assertFalse(wait_for_overviews("https://notebooklm.google.com/notebook/id",
+                                            min_video=1, min_audio=0, retried=("video",),
+                                            failed_baseline={"video": 1}))
+
+    def test_failed_kinds_rules(self):
+        def st(**video):
+            return _status(video={"playable": 0, "failed": False, "generating": False, **video})
+
+        kinds = ("video", "audio", "infographic")
+        # not retried: any failure counts
+        self.assertEqual(failed_kinds(st(failed=True, generating=True), kinds), ["video"])
+        # retried: a stale failed row beside a generating or playable retry does not count
+        self.assertEqual(failed_kinds(st(failed=True, generating=True, failed_rows=1), kinds,
+                                      retried=("video",), baseline={"video": 1}), [])
+        self.assertEqual(failed_kinds(st(failed=True, playable=1), kinds, retried=("video",)), [])
+        # retried: nothing alive of that kind, or more failed rows than at the retry, counts
+        self.assertEqual(failed_kinds(st(failed=True), kinds, retried=("video",)), ["video"])
+        self.assertEqual(failed_kinds(st(failed=True, generating=True, failed_rows=2), kinds,
+                                      retried=("video",), baseline={"video": 1}), ["video"])
+        # infographic counts "ready", not "playable"
+        status = _status(infographic={"ready": 1, "generating": False, "failed": True})
+        self.assertEqual(failed_kinds(status, kinds, retried=("infographic",)), [])
+
     @patch("notebooklm.generation.wait_for_overviews", return_value=True)
     def test_wait_for_video_overview_is_backward_compatible_wrapper(self, wait):
         result = wait_for_video_overview(
@@ -454,7 +524,7 @@ class StudioRowsDomTests(StudioDomTestCase):
         page = self.studio_page(infographic_row("Why Agents Failed and How to Try Again"))
         self.assertEqual(
             overview_status(page)["infographic"],
-            {"ready": 1, "generating": False, "failed": False},
+            {"ready": 1, "generating": False, "failed": False, "failed_rows": 0},
         )
 
     def test_status_js_reads_failure_outside_title(self):
@@ -463,21 +533,32 @@ class StudioRowsDomTests(StudioDomTestCase):
         )
         self.assertEqual(
             overview_status(page)["infographic"],
-            {"ready": 0, "generating": False, "failed": True},
+            {"ready": 0, "generating": False, "failed": True, "failed_rows": 1},
         )
 
     def test_status_js_reads_generating_infographic_row(self):
         page = self.studio_page(infographic_row("", details="based on 1 source", generating=True))
         self.assertEqual(
             overview_status(page)["infographic"],
-            {"ready": 0, "generating": True, "failed": False},
+            {"ready": 0, "generating": True, "failed": False, "failed_rows": 0},
         )
 
     def test_status_js_ignores_failed_word_in_audio_title(self):
         page = self.studio_page(audio_row("Why Agents Failed"))
         self.assertEqual(
             overview_status(page)["audio"],
-            {"playable": 1, "failed": False, "generating": False},
+            {"playable": 1, "failed": False, "generating": False, "failed_rows": 0},
+        )
+
+    def test_status_js_counts_each_failed_row(self):
+        page = self.studio_page(
+            infographic_row("A", details="Generation failed · Try again")
+            + infographic_row("B", details="Generation failed · Try again")
+            + infographic_row("", details="based on 1 source", generating=True)
+        )
+        self.assertEqual(
+            overview_status(page)["infographic"],
+            {"ready": 0, "generating": True, "failed": True, "failed_rows": 2},
         )
 
     @patch("notebooklm.generation._confirm_dialog")
@@ -495,9 +576,9 @@ SIGNED_OUT_URL = (
 )
 
 
-def _status(infographic=None):
+def _status(infographic=None, video=None):
     return {
-        "video": {"playable": 0, "failed": False, "generating": False},
+        "video": video or {"playable": 0, "failed": False, "generating": False},
         "audio": {"playable": 0, "failed": False, "generating": False},
         "infographic": infographic
         or {"ready": 0, "generating": False, "failed": False},
