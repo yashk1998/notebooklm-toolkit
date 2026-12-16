@@ -464,6 +464,14 @@ class RunWeekTests(unittest.TestCase):
             pipeline.run_week(NOW)
             self.assertEqual(h.calls["select_papers"], 1)
 
+    def test_dry_run_stops_on_credential_problems_before_asking_claude(self):
+        with Harness(self) as h:
+            h.preflight_problems = ["ANTHROPIC_API_KEY not set: add ANTHROPIC_API_KEY to .env"]
+            with self.assertRaises(pipeline.PreflightError):
+                pipeline.run_week(NOW, dry_run=True)
+            self.assertEqual(h.calls["select_papers"], 0)
+            self.assertFalse((h.root / "uploads" / "weeks").exists())
+
     def test_dead_paper_url_falls_back_to_the_dair_link(self):
         with Harness(self) as h:
             h.url_ok = lambda url: url != BETA_URL

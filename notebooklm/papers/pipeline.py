@@ -940,8 +940,8 @@ def _run_lock():
 def run_week(now: datetime, headless: bool = True, dry_run: bool = False) -> list[EpisodeState]:
     """Plan the newest dair-ai week if it is new, then take every unfinished episode to staged.
 
-    When there is work, credentials are checked first (``preflight``); any problem raises
-    ``PreflightError`` before anything is planned or created.
+    When there is work, credentials are checked first (``preflight``, also for a dry run); any
+    problem raises ``PreflightError`` before Claude is asked or anything is created.
 
     Returns the episodes worked on (``[]`` when there was nothing to do). With ``dry_run``
     it only plans (saving Claude's selection so it is not asked twice) and prints the plan,
@@ -970,11 +970,9 @@ def _run_week(now: datetime, headless: bool, dry_run: bool) -> list[EpisodeState
         print("Nothing to do: the newest week is already processed and no episode is unfinished.")
         return []
 
-    problems = preflight()
-    if problems and not dry_run:
+    problems = preflight()  # dry runs too: stop before Claude is asked anything
+    if problems:
         raise PreflightError(problems)
-    for problem in problems:
-        print(f"warning: {problem}")
 
     if new_week:
         if dry_run:
