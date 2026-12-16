@@ -66,6 +66,9 @@ EXTRACTION_QUESTIONS = [
     "List every source in this notebook, each with its title and full URL, one per "
     "line, and say what each source is useful for.",
 ]
+# Questions whose answer is mandatory (0-based index): misconceptions/limitations
+# carry required coverage, the source list carries link safety.
+REQUIRED_QUESTIONS = (3, 5)
 
 
 def _clean_answer(answer: str) -> str:
@@ -82,19 +85,27 @@ def extract_material(notebook_url: str, headless: bool = True) -> str:
     ``MIN_MATERIAL_CHARS`` so a fragment is never used as research material.
     """
     parts: list[str] = []
-    failed = 0
+    failed: list[int] = []
     for i, question in enumerate(EXTRACTION_QUESTIONS, 1):
         answer = ask_notebooklm(question, notebook_url, headless=headless)
         text = _clean_answer(answer) if answer else ""
         if not text:
-            failed += 1
+            failed.append(i)
+            print(f"  Extraction question {i} of {len(EXTRACTION_QUESTIONS)} "
+                  f"returned nothing: {question[:80]}...")
             continue
         parts.append(f"--- Answer {i} ---\n{text}")
+    missing = [i for i in failed if i - 1 in REQUIRED_QUESTIONS]
+    if missing:
+        raise ValueError(
+            f"required extraction question(s) {missing} returned nothing "
+            "(misconceptions/limitations and the source list are mandatory)"
+        )
     material = "\n\n".join(parts)
     if len(material) < MIN_MATERIAL_CHARS:
         raise ValueError(
             f"extracted material is only {len(material)} chars (minimum "
-            f"{MIN_MATERIAL_CHARS}); {failed} of {len(EXTRACTION_QUESTIONS)} "
+            f"{MIN_MATERIAL_CHARS}); {len(failed)} of {len(EXTRACTION_QUESTIONS)} "
             "questions returned nothing"
         )
     return material
@@ -214,7 +225,7 @@ class _HtmlChecker(HTMLParser):
     """Fail-closed check: only inert tags, and only ``href`` on links."""
 
     def __init__(self, allowed_urls: set[str]):
-        super().__init__(convert_charrefs=True)
+        super().__init__(convert_charrefs=False)  # a literal '<' in data is then always stray
         self.allowed_urls = allowed_urls
         self.problems: list[str] = []
 
@@ -240,6 +251,14 @@ class _HtmlChecker(HTMLParser):
     def handle_startendtag(self, tag, attrs):
         self._tag(tag, attrs)
 
+    def handle_comment(self, data):
+        # Parsers and browsers disagree on abruptly closed comments (<!-->).
+        self.problems.append("blog_html contains a comment, which is not allowed")
+
+    def handle_data(self, data):
+        if "<" in data:
+            self.problems.append("blog_html contains a stray '<' or an unfinished tag")
+
     def handle_decl(self, decl):
         self.problems.append("blog_html contains a declaration, which is not allowed")
 
@@ -252,8 +271,14 @@ class _HtmlChecker(HTMLParser):
 
 def _html_problems(blog_html: str, allowed: set[str]) -> list[str]:
     checker = _HtmlChecker(allowed)
-    checker.feed(blog_html or "")
+    text = blog_html or ""
+    # Fail closed on markup the parser and browsers may read differently.
+    if "<!" in text or "<?" in text:
+        checker.problems.append("blog_html contains a comment, declaration or CDATA block")
+    checker.feed(text)
     checker.close()
+    if checker.rawdata or text.rfind("<") > text.rfind(">"):
+        checker.problems.append("blog_html ends with an unfinished tag")
     return list(dict.fromkeys(checker.problems))
 
 

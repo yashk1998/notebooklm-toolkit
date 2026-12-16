@@ -107,12 +107,34 @@ class ExtractMaterialTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 brief.extract_material(NB)
 
-    def test_missing_answers_are_skipped_if_enough_remains(self):
+    def test_optional_missing_answer_is_skipped_and_reported(self):
         n = len(EXTRACTION_QUESTIONS)
         replies = [None] + ["z" * 1000] * (n - 1)
-        with mock.patch.object(brief, "ask_notebooklm", side_effect=replies):
+        with mock.patch.object(brief, "ask_notebooklm", side_effect=replies), \
+                mock.patch("builtins.print") as out:
             material = brief.extract_material(NB)
         self.assertGreaterEqual(len(material), 2000)
+        printed = " ".join(str(c.args[0]) for c in out.call_args_list)
+        self.assertIn("question 1 ", printed)
+
+    def test_required_question_missing_raises_even_if_total_is_long(self):
+        n = len(EXTRACTION_QUESTIONS)
+        for idx in brief.REQUIRED_QUESTIONS:
+            for empty in (None, "   " + FOLLOW_UP_REMINDER):
+                with self.subTest(question=idx + 1, empty=empty):
+                    replies = ["z" * 3000 + FOLLOW_UP_REMINDER] * n
+                    replies[idx] = empty
+                    with mock.patch.object(brief, "ask_notebooklm", side_effect=replies), \
+                            mock.patch("builtins.print") as out:
+                        with self.assertRaises(ValueError) as ctx:
+                            brief.extract_material(NB)
+                    self.assertIn(str(idx + 1), str(ctx.exception))
+                    self.assertTrue(out.called)
+
+    def test_required_questions_are_misconceptions_and_sources(self):
+        self.assertEqual(brief.REQUIRED_QUESTIONS, (3, 5))
+        self.assertIn("misconception", EXTRACTION_QUESTIONS[3].casefold())
+        self.assertIn("url", EXTRACTION_QUESTIONS[5].casefold())
 
 
 class WriteBriefTests(unittest.TestCase):
@@ -309,12 +331,25 @@ class WriteBriefTests(unittest.TestCase):
             "unknown link": '<a href="https://evil.example/x">x</a>',
             "style attr": '<p style="x">hi</p>',
             "svg": "<svg onload=x></svg>",
+            "abrupt comment": "<!--><script>alert(1)</script>-->",
+            "abrupt comment 2": "<!---><script>alert(1)</script>-->",
+            "plain comment": "<p>x</p><!-- hidden -->",
+            "cdata": "<![CDATA[x]]>",
+            "doctype": "<!DOCTYPE html><p>x</p>",
+            "processing instruction": "<?php echo 1 ?>",
+            "trailing script": "<p>hi</p><script",
+            "trailing tag": '<p>x</p><a href="https://example.org/blog/alpha-agents',
+            "stray lt": "<p>a < b</p>",
         }
         for name, html in bad_html.items():
             with self.subTest(name):
                 out, m = _write(_brief(blog_html=html), _brief())
                 self.assertEqual(m.call_count, 2)
                 self.assertNotIn("<script", out.blog_html.casefold())
+
+    def test_blog_html_escaped_entities_are_not_flagged(self):
+        html = "<p>1 &lt; 2 &amp;&amp; 3 &gt; 2</p>"
+        self.assertEqual(brief._html_problems(html, set()), [])
 
     def test_blog_html_with_script_after_retry_raises(self):
         bad = _brief(blog_html="<script>x</script>")
