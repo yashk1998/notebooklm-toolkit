@@ -724,6 +724,9 @@ def published_ep(slug, slot, status="published", **kw):
     return EpisodeState(**data)
 
 
+REAL_NOTEBOOKLM_LANDING_URL = pipeline._notebooklm_landing_url
+
+
 class PreflightTests(unittest.TestCase):
     """The credential check before a run: every dependency faked, no live calls."""
 
@@ -733,6 +736,9 @@ class PreflightTests(unittest.TestCase):
         self.state_file = Path(tmp.name) / "state.json"
         self.write_cookies([{"name": "__Secure-1PSID", "domain": ".google.com", "expires": -1}])
         self.youtube_ok = True
+        self.landing_url = "https://notebook.google.com/"
+        self.landing_error = None
+        self.landings = 0
         self.azure_error = None
         self.ghost_error = None
         self.ghost_checks = 0
@@ -755,6 +761,7 @@ class PreflightTests(unittest.TestCase):
                "ANTHROPIC_API_KEY": "k", "ANTHROPIC_WORKSPACE_ID": "w"}
         for patch in (
             mock.patch.object(pipeline, "NOTEBOOKLM_STATE_FILE", self.state_file),
+            mock.patch.object(pipeline, "_notebooklm_landing_url", self.landing),
             mock.patch.object(pipeline.toolkit_youtube, "refresh_token_noninteractive",
                               lambda: self.youtube_ok),
             mock.patch.object(pipeline, "AzureCliCredential", Credential),
@@ -763,6 +770,12 @@ class PreflightTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             self.enterContext(patch)
+
+    def landing(self):
+        self.landings += 1
+        if self.landing_error:
+            raise self.landing_error
+        return self.landing_url
 
     def write_cookies(self, cookies):
         import json
@@ -786,6 +799,64 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("python run.py cli/auth.py reauth", problems[0])
         self.state_file.unlink()
         self.assertIn("python run.py cli/auth.py", pipeline.preflight()[0])
+
+    def test_notebooklm_session_revoked_on_googles_side(self):
+        # Live 2026-12-16: unexpired cookie, but Google showed "Choose an account / Signed out".
+        for url in (
+            "https://accounts.google.com/v3/signin/accountchooser?continue=https://notebook.google.com/login",
+            "https://notebook.google.com/trynow",
+        ):
+            with self.subTest(url=url):
+                self.landing_url = url
+                problems = pipeline.preflight()
+                self.assertEqual(problems, [pipeline.NOTEBOOKLM_EXPIRED])
+                self.assertIn("python run.py cli/auth.py reauth", problems[0])
+
+    def test_notebooklm_page_load_error_is_one_problem_line(self):
+        self.landing_error = RuntimeError("Page.goto: Timeout 30000ms exceeded.\nCall log: ...")
+        problems = pipeline.preflight()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("NotebookLM could not be loaded", problems[0])
+        self.assertNotIn("\n", problems[0])
+
+    def test_notebooklm_page_is_not_loaded_when_the_cookie_already_fails(self):
+        self.state_file.unlink()
+        self.assertIn("cli/auth.py setup", pipeline.preflight()[0])
+        self.write_cookies([{"name": "SID", "domain": ".google.com", "expires": 1000}])
+        self.assertEqual(pipeline.preflight(), [pipeline.NOTEBOOKLM_EXPIRED])
+        self.assertEqual(self.landings, 0)
+
+    def test_landing_check_holds_the_browser_lock_and_reads_the_final_url(self):
+        test = self
+
+        class Page:
+            url = "https://notebook.google.com/"
+
+            def goto(self, url, **kwargs):
+                test.assertTrue(lock_held())
+                test.visited = url
+                self.url = "https://accounts.google.com/v3/signin/accountchooser"
+
+        def lock_held():
+            try:
+                with state.BrowserLock(blocking=False):
+                    return False
+            except state.BrowserBusy:
+                return True
+
+        @contextlib.contextmanager
+        def browser_page(headless=True):
+            test.assertTrue(headless)
+            yield Page()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(state, "DATA_DIR", Path(tmp)), \
+                mock.patch.object(pipeline, "_browser_page", browser_page), \
+                mock.patch.object(pipeline, "NOTEBOOKLM_LANDING_WAIT_SECONDS", 0):
+            url = REAL_NOTEBOOKLM_LANDING_URL()
+            self.assertFalse(lock_held())  # released afterwards
+        self.assertEqual(self.visited, pipeline.NOTEBOOK_HOME)
+        self.assertEqual(url, "https://accounts.google.com/v3/signin/accountchooser")
 
     def test_youtube_token(self):
         self.youtube_ok = False

@@ -40,7 +40,7 @@ from notebooklm import create, download, generation, sources
 from notebooklm import youtube as toolkit_youtube
 from notebooklm.browser import BrowserFactory
 from notebooklm.bundle import AUDIO_EXTS, VIDEO_EXTS, slugify
-from notebooklm.config import STATE_FILE
+from notebooklm.config import NOTEBOOK_HOME, STATE_FILE, is_logged_in_url, is_logged_out_url
 from notebooklm.papers import (
     approval, art, brief, dair, feed, ghost, media, schedule, select, state, storage, yt,
 )
@@ -241,7 +241,40 @@ def _short(exc: Exception) -> str:
     return first[:160]
 
 
+NOTEBOOKLM_EXPIRED = "NotebookLM login expired: run: python run.py cli/auth.py reauth"
+NOTEBOOKLM_LANDING_WAIT_SECONDS = 3
+
+
+def _notebooklm_landing_url() -> str:
+    """Where a headless load of NotebookLM ends up (under the BrowserLock, read-only)."""
+    with state.BrowserLock(blocking=True):
+        with _browser_page(True) as page:
+            page.goto(NOTEBOOK_HOME, wait_until="domcontentloaded", timeout=30000)
+            time.sleep(NOTEBOOKLM_LANDING_WAIT_SECONDS)
+            return page.url
+
+
 def _check_notebooklm() -> str | None:
+    """A saved, unexpired Google session cookie, then a real headless load of NotebookLM.
+
+    The cookie check alone missed a session Google had revoked (live 2026-12-16: the
+    cookie was unexpired, but every page went to the "Choose an account / Signed out"
+    screen), so the page load decides.
+    """
+    problem = _check_notebooklm_cookie()
+    if problem:
+        return problem
+    try:
+        url = _notebooklm_landing_url()
+    except Exception as exc:
+        return (f"NotebookLM could not be loaded to check the login ({_short(exc)}): "
+                "try again, or run: python run.py cli/auth.py validate")
+    if is_logged_out_url(url) or not is_logged_in_url(url):
+        return NOTEBOOKLM_EXPIRED
+    return None
+
+
+def _check_notebooklm_cookie() -> str | None:
     """Saved Google session cookie present and unexpired (no browser is opened)."""
     try:
         cookies = json.loads(NOTEBOOKLM_STATE_FILE.read_text(encoding="utf-8")).get("cookies") or []
@@ -258,7 +291,7 @@ def _check_notebooklm() -> str | None:
         expires = cookie.get("expires", -1)
         if expires is None or expires == -1 or expires > now:
             return None
-    return "NotebookLM login expired: run: python run.py cli/auth.py reauth"
+    return NOTEBOOKLM_EXPIRED
 
 
 def _check_youtube() -> str | None:
