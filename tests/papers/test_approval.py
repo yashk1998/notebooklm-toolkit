@@ -323,6 +323,8 @@ class ApproveTests(ApprovalBase):
         self.assertEqual(at, SLOT)
         self.assertIsNotNone(at.tzinfo)
         self.assertIn("scheduled", out.lower())
+        self.assertIn("feed item goes live at the slot through the 10:05 publish run", out)
+        self.assertIn("next 07:30 daily run if the Mac was asleep", out)
 
     def test_late_approval_publishes_now(self):
         self.save()
@@ -331,7 +333,8 @@ class ApproveTests(ApprovalBase):
         self.assertLessEqual(at, AFTER)
         self.assertEqual(load_episode("2026-12-22-some-paper").status, "approved")
         self.assertIn("now", out.lower())
-        self.assertIn("publish-due", out)
+        self.assertIn("feed item goes live on the next publish run", out)
+        self.assertIn("07:30 daily run", out)
 
     def test_no_take_leaves_description_and_ghost_alone(self):
         self.save()

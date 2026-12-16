@@ -290,8 +290,10 @@ def _confirmation(ep, slot, publish_now, scheduled, take, ghost_filled) -> str:
         lines.append(f"Video: scheduled to go public {_slot_text(slot)}.")
     audio = ep.public_blobs.get("audio.mp3")
     lines.append("Podcast: the episode files are public" + (f" ({audio})" if audio else "")
-                 + ("; the feed item goes live on the next publish-due run." if publish_now
-                    else "; the feed item is added at the slot by publish-due."))
+                 + ("; the feed item goes live on the next publish run (the 07:30 daily run, or a "
+                    "Tue/Fri 10:05 publish run if that comes first)." if publish_now
+                    else "; the feed item goes live at the slot through the 10:05 publish run "
+                    "(or the next 07:30 daily run if the Mac was asleep)."))
     lines.append('Playlist "Paper to Practice": public.')
     lines.append("Blog: the Ghost draft stays a draft. Publish it yourself once the video is live.")
     if not take:
