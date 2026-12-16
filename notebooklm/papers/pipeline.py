@@ -32,11 +32,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import requests
+from azure.identity import AzureCliCredential
 from googleapiclient.errors import HttpError
 
 from notebooklm import create, download, generation, sources
+from notebooklm import youtube as toolkit_youtube
 from notebooklm.browser import BrowserFactory
 from notebooklm.bundle import AUDIO_EXTS, VIDEO_EXTS, slugify
+from notebooklm.config import STATE_FILE
 from notebooklm.papers import (
     approval, art, brief, dair, feed, ghost, media, schedule, select, state, storage, yt,
 )
@@ -85,6 +88,15 @@ _HOLDS_SLOT = ("planned", "staged", "approved", "published")
 
 class PipelineError(RuntimeError):
     """One or more episodes stopped; the message says which and why."""
+
+
+class PreflightError(PipelineError):
+    """A credential is missing or expired; nothing was created."""
+
+    def __init__(self, problems: list[str]):
+        self.problems = list(problems)
+        super().__init__("credential check failed, nothing was created:\n"
+                         + "\n".join(f"- {p}" for p in self.problems))
 
 
 def _now() -> datetime:
@@ -191,6 +203,95 @@ def url_resolves(url: str) -> bool:
     except requests.RequestException:
         return False
     return 200 <= code < 400
+
+
+# ---------------------------------------------------------------------------
+# Credential check (before a run creates anything)
+# ---------------------------------------------------------------------------
+
+NOTEBOOKLM_STATE_FILE = STATE_FILE
+GOOGLE_SESSION_COOKIES = {"SID", "__Secure-1PSID", "__Secure-3PSID"}
+STORAGE_SCOPE = "https://storage.azure.com/.default"
+
+
+def _short(exc: Exception) -> str:
+    first = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+    return first[:160]
+
+
+def _check_notebooklm() -> str | None:
+    """Saved Google session cookie present and unexpired (no browser is opened)."""
+    try:
+        cookies = json.loads(NOTEBOOKLM_STATE_FILE.read_text(encoding="utf-8")).get("cookies") or []
+    except FileNotFoundError:
+        return "NotebookLM is not signed in: run: python run.py cli/auth.py setup"
+    except (OSError, ValueError, AttributeError):
+        return "NotebookLM session file is unreadable: run: python run.py cli/auth.py reauth"
+    now = time.time()
+    for cookie in cookies:
+        if cookie.get("name") not in GOOGLE_SESSION_COOKIES:
+            continue
+        if not str(cookie.get("domain", "")).endswith("google.com"):
+            continue
+        expires = cookie.get("expires", -1)
+        if expires is None or expires == -1 or expires > now:
+            return None
+    return "NotebookLM login expired: run: python run.py cli/auth.py reauth"
+
+
+def _check_youtube() -> str | None:
+    if toolkit_youtube.refresh_token_noninteractive():
+        return None
+    return "YouTube token missing or revoked: run: python run.py cli/upload.py --auth-only"
+
+
+def _check_ghost() -> str | None:
+    missing = [n for n in ("GHOST_URL", "GHOST_ADMIN_API_KEY") if not os.getenv(n, "").strip()]
+    if missing:
+        return f"{' and '.join(missing)} not set: add {' and '.join(missing)} to .env"
+    try:
+        _ghost_client().check_auth()
+    except Exception as exc:
+        return (f"Ghost refused the admin key or is unreachable ({_short(exc)}): "
+                "check GHOST_URL and GHOST_ADMIN_API_KEY in .env")
+    return None
+
+
+def _check_azure() -> str | None:
+    try:
+        AzureCliCredential().get_token(STORAGE_SCOPE)
+    except Exception as exc:
+        return f"Azure sign-in missing or expired ({_short(exc)}): run: az login"
+    return None
+
+
+def _check_anthropic() -> str | None:
+    missing = [n for n in ("ANTHROPIC_API_KEY", "ANTHROPIC_WORKSPACE_ID") if not os.getenv(n, "").strip()]
+    if missing:
+        return f"{' and '.join(missing)} not set: add {' and '.join(missing)} to .env"
+    return None
+
+
+_CHECKS = (
+    ("NotebookLM", _check_notebooklm),
+    ("YouTube", _check_youtube),
+    ("Ghost", _check_ghost),
+    ("Azure", _check_azure),
+    ("Claude", _check_anthropic),
+)
+
+
+def preflight() -> list[str]:
+    """One actionable line per missing or expired credential; ``[]`` when all are usable."""
+    problems = []
+    for name, check in _CHECKS:
+        try:
+            problem = check()
+        except Exception as exc:  # a broken check is itself a problem to report
+            problem = f"{name} check failed ({_short(exc)})"
+        if problem:
+            problems.append(problem)
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -777,6 +878,9 @@ def next_step(ep: EpisodeState) -> str:
 def run_week(now: datetime, headless: bool = True, dry_run: bool = False) -> list[EpisodeState]:
     """Plan the newest dair-ai week if it is new, then take every unfinished episode to staged.
 
+    When there is work, credentials are checked first (``preflight``); any problem raises
+    ``PreflightError`` before anything is planned or created.
+
     Returns the episodes worked on (``[]`` when there was nothing to do). With ``dry_run``
     it only plans (saving Claude's selection so it is not asked twice) and prints the plan,
     creating nothing. Raises ``PipelineError`` naming every episode that stopped; the others
@@ -791,7 +895,18 @@ def run_week(now: datetime, headless: bool = True, dry_run: bool = False) -> lis
         print(f"Could not read the newest dair-ai week ({exc}); continuing unfinished episodes.")
         week = None
 
-    if week is not None and not _week_planned(week.id):
+    new_week = week is not None and not _week_planned(week.id)
+    if not new_week and not unfinished_episodes():
+        print("Nothing to do: the newest week is already processed and no episode is unfinished.")
+        return []
+
+    problems = preflight()
+    if problems and not dry_run:
+        raise PreflightError(problems)
+    for problem in problems:
+        print(f"warning: {problem}")
+
+    if new_week:
         if dry_run:
             planned = _plan_week(week, now, save=False)
             for ep in planned:
@@ -805,10 +920,6 @@ def run_week(now: datetime, headless: bool = True, dry_run: bool = False) -> lis
         for ep in episodes:
             print(f"Would continue {ep.slug} at step {next_step(ep)}")
         return episodes
-    if not episodes:
-        print("Nothing to do: the newest week is already processed and no episode is unfinished.")
-        return []
-
     errors: dict[str, str] = {}
 
     def guarded(fn, ep):

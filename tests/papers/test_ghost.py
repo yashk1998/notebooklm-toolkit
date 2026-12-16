@@ -254,6 +254,22 @@ class TestImagesAndLookup(unittest.TestCase):
         self.assertEqual(call["params"]["filter"], "tag:paper-to-practice+status:published")
         self.assertEqual(s.writes, [])
 
+    def test_check_auth_is_one_cheap_authenticated_get(self):
+        c, s = client(lambda m, u, kw: FakeResponse(200, {"posts": [{"id": "1"}]}))
+        c.check_auth()
+        self.assertEqual(len(s.calls), 1)
+        call = s.calls[0]
+        self.assertEqual(call["method"], "GET")
+        self.assertEqual(call["url"], API + "/posts/")
+        self.assertEqual(call["params"], {"limit": "1", "fields": "id"})
+        self.assertTrue(call["headers"]["Authorization"].startswith("Ghost "))
+        self.assertEqual(s.writes, [])
+
+    def test_check_auth_raises_on_a_rejected_key(self):
+        c, s = client(lambda m, u, kw: FakeResponse(401, {"errors": [{"message": "Invalid token"}]}))
+        with self.assertRaises(GhostError):
+            c.check_auth()
+
     def test_bad_tag_slug_rejected(self):
         c, s = client(lambda m, u, kw: FakeResponse(200, {"posts": []}))
         for bad in ("a+status:draft", "paper\n", ""):

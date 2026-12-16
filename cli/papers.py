@@ -11,7 +11,8 @@
     python run.py cli/papers.py precheck              # exit 0 when a run has work, else 1
     python run.py cli/papers.py cleanup
 
-``run`` reads the newest dair-ai week, picks two papers and stages each episode
+``run`` checks credentials (NotebookLM, YouTube, Ghost, Azure, Claude) first, then
+reads the newest dair-ai week, picks two papers and stages each episode
 (private video, private audio, Ghost draft), then prints its approval request.
 Progress is saved after every step; running it again continues where it stopped.
 Nothing is published until ``approve`` gets a valid code.
@@ -35,6 +36,11 @@ def _run(args) -> int:
     except KeyboardInterrupt:
         print("\nInterrupted; run it again to continue where it stopped.")
         return 130
+    except pipeline.PreflightError as error:
+        for problem in error.problems:
+            print(problem)
+        print("Nothing was created; fix the above, then run again.")
+        return 1
     except Exception as error:
         print(f"\nPipeline stopped: {error}")
         print("Fix the cause, then run again: python run.py cli/papers.py run")

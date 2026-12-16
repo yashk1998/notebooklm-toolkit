@@ -190,6 +190,10 @@ class GhostClient:
                           forbid_status=True, tolerate=(409,))
         return out is not None
 
+    def check_auth(self) -> None:
+        """Cheap authenticated read (one post id); raises ``GhostError`` if the URL or key is wrong."""
+        self._get("/posts/", {"limit": "1", "fields": "id"})
+
     def published_posts_with_tag(self, tag: str) -> list[dict]:
         """Read-only lookup of published posts carrying a tag slug."""
         if not _TAG_SLUG.fullmatch(tag or ""):

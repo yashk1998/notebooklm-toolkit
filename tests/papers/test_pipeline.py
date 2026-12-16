@@ -135,6 +135,7 @@ class Harness:
         self.overview = {}
         self.thumbnail_error = None
         self.blog_posts = {}
+        self.preflight_problems = []
         self.descriptions = {}
         self.stack = contextlib.ExitStack()
 
@@ -230,6 +231,7 @@ class Harness:
             p(pipeline, "SETTLE_SECONDS", 0),
             p(pipeline, "_now", lambda: STAGED_AT),
             p(pipeline, "_browser_page", self.browser_page),
+            p(pipeline, "preflight", f("preflight", lambda: list(self.preflight_problems))),
             p(pipeline, "_ghost_client", lambda: FakeGhost(self)),
             p(pipeline, "url_resolves", f("url_resolves", lambda url: self.url_ok(url))),
             p(pipeline.dair, "fetch_latest_week", f("fetch_latest_week", WEEK)),
@@ -557,6 +559,123 @@ def published_ep(slug, slot, status="published", **kw):
     return EpisodeState(**data)
 
 
+class PreflightTests(unittest.TestCase):
+    """The credential check before a run: every dependency faked, no live calls."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state_file = Path(tmp.name) / "state.json"
+        self.write_cookies([{"name": "__Secure-1PSID", "domain": ".google.com", "expires": -1}])
+        self.youtube_ok = True
+        self.azure_error = None
+        self.ghost_error = None
+        self.ghost_checks = 0
+        test = self
+
+        class Credential:
+            def get_token(self, scope):
+                test.scope = scope
+                if test.azure_error:
+                    raise test.azure_error
+                return mock.Mock(token="t")
+
+        class Ghost:
+            def check_auth(self):
+                test.ghost_checks += 1
+                if test.ghost_error:
+                    raise test.ghost_error
+
+        env = {"GHOST_URL": "https://blog.example.com", "GHOST_ADMIN_API_KEY": "id:00",
+               "ANTHROPIC_API_KEY": "k", "ANTHROPIC_WORKSPACE_ID": "w"}
+        for patch in (
+            mock.patch.object(pipeline, "NOTEBOOKLM_STATE_FILE", self.state_file),
+            mock.patch.object(pipeline.toolkit_youtube, "refresh_token_noninteractive",
+                              lambda: self.youtube_ok),
+            mock.patch.object(pipeline, "AzureCliCredential", Credential),
+            mock.patch.object(pipeline, "_ghost_client", Ghost),
+            mock.patch.dict(os.environ, env),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.enterContext(patch)
+
+    def write_cookies(self, cookies):
+        import json
+
+        self.state_file.write_text(json.dumps({"cookies": cookies}))
+
+    def test_all_good(self):
+        self.assertEqual(pipeline.preflight(), [])
+        self.assertEqual(self.ghost_checks, 1)
+        self.assertEqual(self.scope, "https://storage.azure.com/.default")
+
+    def test_notebooklm_session(self):
+        future = datetime.now().timestamp() + 86400
+        self.write_cookies([{"name": "SID", "domain": ".google.com", "expires": future}])
+        self.assertEqual(pipeline.preflight(), [])
+        self.write_cookies([{"name": "SID", "domain": ".google.com", "expires": 1000},
+                            {"name": "NID", "domain": ".google.com", "expires": -1}])
+        problems = pipeline.preflight()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("NotebookLM", problems[0])
+        self.assertIn("python run.py cli/auth.py reauth", problems[0])
+        self.state_file.unlink()
+        self.assertIn("python run.py cli/auth.py", pipeline.preflight()[0])
+
+    def test_youtube_token(self):
+        self.youtube_ok = False
+        problems = pipeline.preflight()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("python run.py cli/upload.py --auth-only", problems[0])
+
+    def test_ghost_settings_and_key(self):
+        os.environ.pop("GHOST_ADMIN_API_KEY")
+        problems = pipeline.preflight()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("GHOST_ADMIN_API_KEY", problems[0])
+        self.assertEqual(self.ghost_checks, 0)
+        os.environ["GHOST_ADMIN_API_KEY"] = "id:00"
+        self.ghost_error = ghost.GhostError("HTTP 401")
+        problems = pipeline.preflight()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("Ghost", problems[0])
+
+    def test_azure_credential(self):
+        self.azure_error = RuntimeError("Please run 'az login' to set up an account\nmore")
+        problems = pipeline.preflight()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("run: az login", problems[0])
+        self.assertNotIn("\n", problems[0])
+
+    def test_anthropic_settings(self):
+        os.environ["ANTHROPIC_API_KEY"] = " "
+        problems = pipeline.preflight()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("ANTHROPIC_API_KEY", problems[0])
+
+    def test_every_problem_is_reported_on_its_own_line(self):
+        self.youtube_ok = False
+        self.azure_error = RuntimeError("no")
+        os.environ.pop("ANTHROPIC_WORKSPACE_ID")
+        self.state_file.unlink()
+        self.assertEqual(len(pipeline.preflight()), 4)
+
+    def test_run_stops_before_anything_when_credentials_fail(self):
+        with Harness(self) as h:
+            h.preflight_problems = ["YouTube token missing: run: python run.py cli/upload.py --auth-only"]
+            with self.assertRaises(pipeline.PreflightError) as ctx:
+                pipeline.run_week(NOW)
+            self.assertIn("--auth-only", str(ctx.exception))
+            self.assertEqual(h.calls["select_papers"], 0)
+            self.assertEqual(h.calls["browser_page"], 0)
+            for name in CREATIONS:
+                self.assertEqual(h.calls[name], 0, name)
+            self.assertEqual(state.all_episodes(), [])
+            h.preflight_problems = []
+            pipeline.run_week(NOW)
+            self.assertEqual(load_episode(SLUG1).status, "staged")
+
+
 class PublishAndLinkTests(unittest.TestCase):
     def test_publish_due_marks_due_approved_and_publishes_the_feed(self):
         with Harness(self) as h:
@@ -734,6 +853,16 @@ class CliTests(unittest.TestCase):
             code, out = self.cli("request", "a")
         self.assertEqual(code, 1)
         self.assertIn("published", out)
+
+    def test_run_prints_one_line_per_credential_problem_and_exits_1(self):
+        problems = ["NotebookLM login expired: run: python run.py cli/auth.py reauth",
+                    "Azure sign-in missing or expired: run: az login"]
+        with mock.patch.object(pipeline, "run_week", side_effect=pipeline.PreflightError(problems)):
+            code, out = self.cli("run")
+        self.assertEqual(code, 1)
+        for line in problems:
+            self.assertIn(line + "\n", out)
+        self.assertIn("Nothing was created", out)
 
     def test_run_reports_failure_with_exit_1(self):
         with mock.patch.object(pipeline, "run_week", side_effect=pipeline.PipelineError("boom")):
