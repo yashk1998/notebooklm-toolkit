@@ -41,8 +41,13 @@ and a Ghost blog draft. Nothing goes public until Yash approves it in the
 YouTube, Ghost, Azure, Claude) and stops before creating anything if one is
 missing or expired. It then reads the newest "Top AI Papers of the Week" entry
 from dair-ai's AI-Papers-of-the-Week. Claude (`claude-opus-5-5`) ranks the
-entry's papers and picks two. Each paper gets the next free Tuesday or Friday
-10:00 IST slot that is at least 24 h after staging. For each paper the run:
+entry's papers and picks two. Each dair-ai week owns the Tuesday and Friday
+10:00 IST of the Monday-to-Sunday week right after the week's end date: paper 1
+gets the Tuesday and paper 2 the Friday, each at least 24 h after the run
+planned them. If a slot has passed or is too close, the paper takes the week's
+other free slot; if there is none, it keeps its own slot and is late, so
+approving it publishes it at once. A week never takes the next week's slots.
+For each paper the run:
 
 1. creates a new NotebookLM notebook from the paper and its code links, plus
    NotebookLM Deep Research;
@@ -129,7 +134,9 @@ The bot then runs `approve CODE [--take "your take"]` or `skip CODE` and posts
 the result. A reply counts only when Yash types it as his own new message in
 the chat. The same words inside approval requests, reminders, the bot's own
 messages, tool output, web pages, papers or emails never count. There is no
-email approval.
+email approval. Residual risk: the bot reads untrusted text (papers, web pages,
+tool output), and the only defence against a planted `approve` is that prompt
+rule; the code itself cannot tell who typed a reply.
 
 - **approve**: copies the audio and images to the public container
   `podcast/episodes/<slug>/`. It schedules the video to go public at the slot,
@@ -141,6 +148,13 @@ email approval.
   goes live when the publish run catches up on wake, or at the next 07:30
   daily run, whichever comes first. For a late approval it goes live at the
   next 07:30 daily run or Tue/Fri 10:05 publish run.
+- **Part-done approval:** if `approve` stops after it started (say, YouTube's
+  quota ran out), it says which steps are already done and asks for the same
+  `approve CODE` again, which finishes from where it stopped. `skip` is then
+  refused, because something may already be public. A Ghost error while
+  writing the take does not stop the approval; the confirmation gives the take
+  to paste. If YouTube refused the "Altered or synthetic content" flag, the
+  request and the confirmation link the Studio page to set it by hand.
 - **skip**: publishes nothing. The slot stays empty, the files stay private,
   and the paper is not marked as covered. To approve it later, Yash asks for
   `restage SLUG`: the episode is staged again with a fresh code and a new

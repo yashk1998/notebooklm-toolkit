@@ -106,7 +106,9 @@ and **publish** (Tue and Fri 10:05 IST, id `c1264048-6fbb-4f6b-b7d7-bea7463582e0
   `request SLUG`). Run `restage SLUG` only when Yash himself asks to bring a
   skipped episode back; it prints a fresh request (new code) to post.
 - **Ghost posts stay drafts.** Never publish, schedule or change the status of
-  a post, and never make a video public yourself. Only `approve` publishes.
+  a post, and never make a video public yourself. Only `approve` makes an
+  episode public; `publish-due` and `link-blogs` upload the podcast feed, which
+  lists only approved episodes whose slot has come.
 - On failure, read the error and the screenshots in `uploads/<slug>/`, fix the
   cause, and run `run` again. Code fixes are limited to NotebookLM selectors and
   waits (never `notebooklm/papers/` or any publishing or approval logic), and
