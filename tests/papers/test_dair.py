@@ -1,3 +1,5 @@
+import contextlib
+import io
 import unittest
 from pathlib import Path
 
@@ -17,7 +19,7 @@ class ReadmeTests(unittest.TestCase):
         self.assertIn("December 7 - December 13", items[0][0])
         self.assertEqual(items[0][1], f"years/2026.md#{DEC_ANCHOR}")
         self.assertIn("November 30 - December 6", items[1][0])
-        self.assertEqual(len(items), 4)
+        self.assertEqual(len(items), 5)
 
 
 class YearFileTests(unittest.TestCase):
@@ -52,12 +54,46 @@ class YearFileTests(unittest.TestCase):
         self.assertEqual(self.week.id, "2026-12-07")
         self.assertIn("December 7 - December 13", self.week.title)
 
-    def test_week_id_december_to_january_uses_heading_year(self):
+    def test_week_id_rollover_week_starts_in_year_before_heading_year(self):
         week = dair.parse_year_file(
             _read("dair_2026.md"),
-            "top-ai-papers-of-the-week-december-28---january-3---2026",
+            "top-ai-papers-of-the-week-december-29---january-4---2026",
         )
-        self.assertEqual(week.id, "2026-12-28")
+        self.assertEqual(week.id, "2025-12-29")
+
+    def test_week_id_normal_week_uses_heading_year(self):
+        self.assertEqual(self.week.id, "2026-12-07")
+        week = dair.parse_year_file(
+            _read("dair_2026.md"),
+            "top-ai-papers-of-the-week-november-30---december-6---2026",
+        )
+        self.assertEqual(week.id, "2026-11-30")
+
+    def test_empty_section_raises_naming_the_anchor(self):
+        md = (
+            "## Top AI Papers of the Week (December 7 - December 13) - 2026\n\n"
+            "| **Paper** | **Links** |\n| --- | --- |\n"
+            "| unexpected new row format | [Paper](https://arxiv.org/abs/0000.00001) |\n"
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            dair.parse_year_file(md, DEC_ANCHOR)
+        self.assertIn(DEC_ANCHOR, str(ctx.exception))
+
+    def test_warns_when_paper_count_is_not_ten(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            dair.parse_year_file(
+                _read("dair_2026.md"),
+                "top-ai-papers-of-the-week-november-30---december-6---2026",
+            )
+        self.assertIn("expected 10", err.getvalue())
+        self.assertIn("3", err.getvalue())
+
+    def test_no_warning_for_ten_papers(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            dair.parse_year_file(_read("dair_2026.md"), DEC_ANCHOR)
+        self.assertEqual(err.getvalue(), "")
 
     def test_other_link_labels_are_lowercased_keys(self):
         self.assertEqual(set(self.week.papers[2].links), {"paper", "code", "tweet"})
