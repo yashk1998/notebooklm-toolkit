@@ -15,6 +15,10 @@ RESEARCH_MODES = ("Fast Research", "Deep Research")
 PAPER_RESEARCH_MODE = "Deep Research"
 # Measured ~261 s for a Deep run; 900 s leaves margin for slow days.
 PAPER_RESEARCH_TIMEOUT_SECONDS = 900
+# Right after a source is inserted the Add source dialog is still closing and hides
+# the rest of the page from the accessibility tree (live 2026-12-16), so the research
+# box is looked for over a few seconds before falling back to the legacy UI.
+RESEARCH_BOX_WAIT_SECONDS = 30
 
 _URL_RE = re.compile(r"https?://[^\s<>\]\[\"')]+", re.IGNORECASE)
 
@@ -267,6 +271,30 @@ def _select_research_mode(page, mode: str) -> None:
     print(f"  Discovery: research mode set to {mode}.")
 
 
+def _wait_for_research_box(page, wait_seconds: float = None):
+    """The research box once it is usable, plus a pending Import button if any.
+
+    Polls for up to ``wait_seconds`` (default ``RESEARCH_BOX_WAIT_SECONDS``): a closing
+    dialog hides the box for a moment, and it may be disabled until a finished run
+    is imported. Returns ``(None, None)`` when the box never appears (legacy UI).
+    """
+    if wait_seconds is None:
+        wait_seconds = RESEARCH_BOX_WAIT_SECONDS
+    deadline = time.time() + wait_seconds
+    while True:
+        box = _first_visible(
+            page.get_by_role("textbox", name=re.compile(r"discover sources based on", re.I))
+        )
+        pending = _first_visible(
+            page.get_by_role("button", name=re.compile(r"^\s*import\s*$", re.I))
+        )
+        if box is not None and (box.is_enabled() or pending is not None):
+            return box, pending
+        if time.time() >= deadline:
+            return box, pending
+        time.sleep(1)
+
+
 def _discover_via_research_box(
     page, topic: str, timeout_seconds: float, research_mode: str = "Fast Research"
 ) -> Optional[int]:
@@ -278,15 +306,9 @@ def _discover_via_research_box(
     run also adds the report itself as a source. Returns how many were offered,
     or None when the box is absent (legacy UI) so the caller can fall back.
     """
-    boxes = page.get_by_role(
-        "textbox", name=re.compile(r"discover sources based on", re.I)
-    )
-    box = _first_visible(boxes)
+    box, pending = _wait_for_research_box(page)
     if box is None:
         return None
-    pending = _first_visible(
-        page.get_by_role("button", name=re.compile(r"^\s*import\s*$", re.I))
-    )
     if not box.is_enabled() and pending is not None:
         # A finished research run (e.g. from an interrupted earlier attempt) is
         # waiting; the box stays disabled until it is imported or dismissed.

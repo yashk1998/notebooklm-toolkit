@@ -252,6 +252,28 @@ class SourceTests(unittest.TestCase):
         self.assertNotIn("Deep Research", page.clicks)
         self.assertEqual(page.clicks[-2:], ["Submit", "Import"])
 
+    @patch("notebooklm.sources.time.sleep")
+    def test_discover_waits_for_the_box_a_closing_dialog_hides(self, sleep):
+        # Live 2026-12-16: straight after "Insert" the Add source dialog is still
+        # closing and the research box is missing from the accessibility tree.
+        page = FakeResearchPage()
+        box = page.elements[0]
+        box.visible = False
+
+        def dialog_closes(seconds):
+            box.visible = True
+
+        sleep.side_effect = dialog_closes
+
+        offered = discover_sources(page, "A paper title", research_mode="Deep Research")
+
+        self.assertEqual(offered, 15)
+        self.assertEqual(page.typed[0], "A paper title")
+        self.assertEqual(
+            [click for click in page.clicks if not click.startswith("Discover")],
+            ["Fast Research", "Deep Research", "Submit", "Import"],
+        )
+
     def test_paper_research_timeout_covers_a_deep_run(self):
         # Deep Research took ~261 s live; the 180 s default would cut it off.
         self.assertGreaterEqual(PAPER_RESEARCH_TIMEOUT_SECONDS, 600)
