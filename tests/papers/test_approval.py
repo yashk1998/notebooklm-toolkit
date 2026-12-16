@@ -500,6 +500,33 @@ class PartialFailureTests(ApprovalBase):
         self.assertIn("may already be scheduled or public", msg)
         self.assertIn(f"send approve {CODE} again to finish", msg)
 
+    def test_resume_failing_in_validation_still_says_what_is_done(self):
+        self.fail["schedule_publish"] = RuntimeError("quota")
+        self.save()
+        with self.assertRaises(approval.ApprovalIncomplete):
+            approval.approve(CODE, "t", BEFORE)
+        del self.fail["schedule_publish"]
+        for failing in ("get_description", "ghost_client"):
+            with self.subTest(failing=failing):
+                if failing == "get_description":
+                    patch = mock.patch.object(approval.yt, "get_description",
+                                              side_effect=RuntimeError("YouTube down"))
+                else:
+                    patch = mock.patch.object(approval, "_ghost_client",
+                                              side_effect=RuntimeError("GHOST_URL is not set"))
+                with patch, self.assertRaises(approval.ApprovalIncomplete) as caught:
+                    approval.approve(CODE, "t", BEFORE)
+                msg = str(caught.exception)
+                self.assertIn("already in the public podcast container", msg)
+                self.assertIn(f"send approve {CODE} again to finish", msg)
+
+    def test_clean_episode_failing_in_validation_raises_the_plain_error(self):
+        self.save()
+        with mock.patch.object(approval.yt, "get_description", side_effect=RuntimeError("YouTube down")):
+            with self.assertRaises(RuntimeError) as caught:
+                approval.approve(CODE, "t", BEFORE)
+        self.assertNotIsInstance(caught.exception, approval.ApprovalIncomplete)
+
     def test_failure_with_nothing_public_says_so(self):
         self.fail["promote"] = approval.storage.NothingPromoted("staged file not found")
         self.save()

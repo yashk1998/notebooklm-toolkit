@@ -292,7 +292,12 @@ def approve(code: str, take: str | None, now: datetime) -> str:
         if refusal:
             return refusal
         take = take or ep.take  # a re-run after a partial failure keeps the earlier take
-        checked = _validate(ep, take, now)
+        try:
+            checked = _validate(ep, take, now)
+        except Exception as exc:
+            if part_done(ep):  # a resume: still say what is already public and how to finish
+                raise ApprovalIncomplete(_incomplete_text(ep, exc)) from exc
+            raise
         if isinstance(checked, str):
             return checked
         slot, names, description, current_description, ghost_client = checked
