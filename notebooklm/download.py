@@ -260,6 +260,24 @@ INFOGRAPHIC_ROWS_JS = """
 """
 
 
+# Patchright's ``locator("artifact-library-item").nth(i)`` does not follow
+# ``querySelectorAll`` order (live 2026-12-16: nth(2) was the audio row while the
+# rows script reported the infographic at index 2, so the audio was downloaded as
+# the infographic). The chosen row is therefore tagged in the page and located by
+# that attribute.
+DOWNLOAD_TARGET_ATTR = "data-p2p-download-target"
+MARK_ROW_JS = """
+(index) => {
+    document.querySelectorAll('[%(attr)s]').forEach(r => r.removeAttribute('%(attr)s'));
+    const row = document.querySelectorAll('artifact-library-item')[index];
+    if (!row) return false;
+    row.setAttribute('%(attr)s', '1');
+    return true;
+}
+""" % {"attr": DOWNLOAD_TARGET_ATTR}
+INFOGRAPHIC_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+
+
 def _safe_filename(name: str) -> str:
     return "".join(c if c.isalnum() or c in " _-." else "_" for c in name).strip() or "infographic"
 
@@ -337,7 +355,10 @@ def download_infographic(
             title = target.get("title") or "infographic"
             print(f"  Downloading infographic: '{title}'")
 
-            row = page.locator("artifact-library-item").nth(target["index"])
+            if not page.evaluate(MARK_ROW_JS, target["index"]):
+                print("  The infographic row disappeared before it could be downloaded.")
+                return None
+            row = page.locator(f"artifact-library-item[{DOWNLOAD_TARGET_ATTR}]").first
             before = {f.resolve() for f in output_path.iterdir() if f.is_file()}
             row.get_by_role("button", name="More").first.click(timeout=5000)
             time.sleep(1.5)
@@ -362,6 +383,10 @@ def download_infographic(
                 print(f"     No downloaded file detected in {output_path}")
                 return None
 
+            if found.suffix and found.suffix.lower() not in INFOGRAPHIC_SUFFIXES:
+                print(f"     The download is not an image ({found.name}); discarding it")
+                found.unlink(missing_ok=True)
+                return None
             dest = output_path / f"{_safe_filename(title)}{found.suffix or '.png'}"
             if found != dest:
                 found.replace(dest)

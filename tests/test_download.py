@@ -4,7 +4,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from notebooklm.download import (
+    DOWNLOAD_TARGET_ATTR,
     INFOGRAPHIC_ROWS_JS,
+    MARK_ROW_JS,
     _wait_for_new_file,
     download_infographic,
 )
@@ -63,6 +65,41 @@ class DownloadInfographicTests(unittest.TestCase):
             self.assertEqual(page.clicked, ["More:0", "Download"])
             self.assertTrue(launch.return_value.closed)
 
+    @patch("notebooklm.download.time.sleep")
+    @patch("notebooklm.download.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.download.sync_playwright")
+    def test_clicks_the_row_the_rows_script_picked_not_the_nth_locator(
+        self, playwright, launch, _sleep
+    ):
+        # Live 2026-12-16: locator nth order differed from querySelectorAll order,
+        # so nth(index) opened the audio row's menu and saved the audio as the infographic.
+        with tempfile.TemporaryDirectory() as tmp:
+            page = FakeStudioPage(Path(tmp), rows=[{"index": 2, "title": ROW_TITLE}])
+            playwright.return_value = FakePlaywrightManager()
+            launch.return_value = FakeContext(page)
+
+            saved = download_infographic("https://notebooklm.google.com/notebook/id", tmp)
+
+            self.assertEqual(page.marked, 2)
+            self.assertEqual(page.clicked, ["More:2", "Download"])
+            self.assertEqual(saved.suffix, ".png")
+
+    @patch("notebooklm.download.time.sleep")
+    @patch("notebooklm.download.BrowserFactory.launch_persistent_context")
+    @patch("notebooklm.download.sync_playwright")
+    def test_a_download_that_is_not_an_image_is_discarded(self, playwright, launch, _sleep):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            page = FakeStudioPage(out, rows=[{"index": 0, "title": ROW_TITLE}],
+                                  served="Some_audio.m4a")
+            playwright.return_value = FakePlaywrightManager()
+            launch.return_value = FakeContext(page)
+
+            saved = download_infographic("https://notebooklm.google.com/notebook/id", tmp)
+
+            self.assertIsNone(saved)
+            self.assertEqual(list(out.iterdir()), [])
+
     @patch("notebooklm.download.time.time")
     @patch("notebooklm.download.time.sleep")
     @patch("notebooklm.download.BrowserFactory.launch_persistent_context")
@@ -114,7 +151,7 @@ class FakeElement:
     def click(self, timeout=None):
         self.page.clicked.append(self.label)
         if self.label == "Download":
-            (self.page.out / SERVED_NAME).write_bytes(b"png-bytes")
+            (self.page.out / self.page.served).write_bytes(b"served-bytes")
 
 
 class FakeLocator:
@@ -149,10 +186,12 @@ class FakeRow:
 class FakeStudioPage:
     url = "https://notebooklm.google.com/notebook/id"
 
-    def __init__(self, out, rows):
+    def __init__(self, out, rows, served=SERVED_NAME):
         self.out = out
         self.rows = rows
+        self.served = served
         self.clicked = []
+        self.marked = None
 
     def set_viewport_size(self, size):
         pass
@@ -161,11 +200,17 @@ class FakeStudioPage:
         pass
 
     def evaluate(self, script, *args):
+        if script == MARK_ROW_JS:
+            self.marked = args[0]
+            return True
         return self.rows if script == INFOGRAPHIC_ROWS_JS else None
 
     def locator(self, selector):
         if selector == "artifact-library-item":
-            return FakeLocator([FakeRow(self, row["index"]) for row in self.rows])
+            # Patchright's nth order need not match the page's DOM order.
+            return FakeLocator([FakeRow(self, i) for i in reversed(range(3))])
+        if selector == f"artifact-library-item[{DOWNLOAD_TARGET_ATTR}]":
+            return FakeLocator([FakeRow(self, self.marked)] if self.marked is not None else [])
         return FakeLocator([FakeElement(self, "Share"), FakeElement(self, "Download")])
 
     def screenshot(self, **kwargs):
