@@ -888,9 +888,10 @@ def request_text(ep: EpisodeState) -> str:
 
 
 def send_request(ep: EpisodeState) -> str:
-    """Build the request, save it to uploads/<slug>/approval-request.txt and return it."""
+    """Build the request, save it to uploads/<slug>/approval-request.txt, mark it sent, return it."""
     text = request_text(ep)
     _write_text(_ep_dir(ep.slug) / "approval-request.txt", text)
+    _mark(ep, "request")
     return text
 
 
@@ -901,9 +902,7 @@ def _finish(ep: EpisodeState, headless: bool) -> None:
     if not _done(ep, "stage"):
         _stage(ep)
     if not _done(ep, "request"):
-        text = send_request(ep)
-        print(f"\n{text}\n")
-        _mark(ep, "request")
+        print(f"\n{send_request(ep)}\n")
 
 
 # ---------------------------------------------------------------------------

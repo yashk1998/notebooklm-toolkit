@@ -966,6 +966,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn(f"approve {ep.approval_code}", out)
 
+    def test_request_marks_the_request_sent_so_runs_do_not_resend_it(self):
+        with Harness(self, crash={"staging_link"}) as h:
+            with self.assertRaises(pipeline.PipelineError):
+                pipeline.run_week(NOW)
+            self.assertIn(SLUG1, [ep.slug for ep in pipeline.unfinished_episodes()])
+            code, out = self.cli("request", SLUG1)
+            self.assertEqual(code, 0)
+            self.assertIn("request", load_episode(SLUG1).completed)
+            self.assertEqual(pipeline.unfinished_episodes(), [])
+            self.assertTrue((h.root / "uploads" / SLUG1 / "approval-request.txt").is_file())
+
     def test_request_refuses_an_episode_not_awaiting_approval(self):
         with Harness(self):
             save_episode(published_ep("a", NOW))
