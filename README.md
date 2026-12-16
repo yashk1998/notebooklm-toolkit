@@ -13,6 +13,21 @@ A Python toolkit for automating [Google NotebookLM](https://notebook.google.com)
 
 ---
 
+## Topic → YouTube in one command
+
+```bash
+python run.py cli/autopipeline.py --topic "How LLM evals work"
+```
+
+Creates a new notebook, imports ~10 web sources via NotebookLM's research,
+generates a Video Overview (Explainer by default, ~15-20 min), downloads it,
+writes metadata and uploads it unlisted. Progress is saved after each step in
+`uploads/<date>-<slug>/state.json`; `--resume <that dir>` continues a stopped run
+without regenerating. See `--help` for `--format`, `--focus-prompt`, `--sources`,
+`--skip-upload` and `--delete-notebook`.
+
+---
+
 ## Prerequisites
 
 - **Python 3.11+** (3.13 recommended — use conda or pyenv)
@@ -299,6 +314,8 @@ notebooklm-toolkit/
 │   ├── generation.py    # trigger + wait for Audio/Video Overviews
 │   ├── metadata.py      # YouTube title/description/tags from notebook sources
 │   ├── gemini.py        # Gemini calls with a model fallback chain
+│   ├── autopipeline.py  # orchestration + state.json checkpoints
+│   ├── bundle.py        # upload bundle layout (video + metadata files)
 │   └── youtube.py       # OAuth + resumable YouTube upload
 ├── cli/                 # Thin CLI wrappers (always call via run.py)
 │   ├── auth.py          # setup | status | reauth | validate | clear | refresh
@@ -308,6 +325,7 @@ notebooklm-toolkit/
 │   ├── download.py      # download Audio/Video Overviews headlessly
 │   ├── create.py        # create a new notebook
 │   ├── delete.py        # delete a notebook (--notebook id/URL and exact --title must match)
+│   ├── autopipeline.py  # topic → notebook → video → YouTube, resumable
 │   ├── pipeline.py      # existing notebook → video + metadata bundle in uploads/
 │   └── upload.py        # upload a bundle to YouTube (--auth-only to sign in)
 ├── scripts/

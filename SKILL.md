@@ -1,17 +1,18 @@
 ---
 name: notebooklm
-description: Use this skill to query your Google NotebookLM notebooks directly from Claude Code for source-grounded, citation-backed answers from Gemini. Supports listing notebooks, asking questions, managing a local library, and downloading Audio/Video Overviews headlessly.
+description: Use this skill to turn a topic into a NotebookLM explainer video uploaded to the user's YouTube channel ("make an explainer on X", "make a video about X"), and to query, create, delete or download from the user's Google NotebookLM (Gemini Notebook) notebooks headlessly.
 ---
 
 # NotebookLM Toolkit — Claude Code Skill
 
-Automate Google NotebookLM from Claude Code: list notebooks, ask questions backed by your documents, and download Audio/Video Overviews.
+Automate Google NotebookLM (now branded Gemini Notebook, at notebook.google.com) from Claude Code: make explainer videos from a topic and upload them to YouTube, list and query notebooks, and download Audio/Video Overviews.
 
 ## When to Use This Skill
 
 Trigger when user:
+- Asks for an explainer / video / YouTube video on a topic ("make an explainer on X") → **Make an Explainer Video** below
 - Mentions NotebookLM or asks to query their notebooks/docs
-- Shares a `https://notebooklm.google.com/notebook/...` URL
+- Shares a `https://notebook.google.com/notebook/...` (or old `notebooklm.google.com`) URL
 - Asks to download audio or video overviews
 - Uses phrases like "ask my NotebookLM", "check my docs", "download the audio/video"
 
@@ -31,6 +32,38 @@ python cli/auth.py status
 ```
 
 `run.py` auto-detects the `notebooklm` conda env, falls back to `.venv`, and installs deps on first run.
+
+## Make an Explainer Video (topic → YouTube)
+
+One command does everything: creates a new notebook, has NotebookLM research
+~10 web sources, generates a Video Overview, downloads it, writes title /
+description / tags, and uploads it **unlisted** to the user's channel.
+
+```bash
+python run.py cli/autopipeline.py --topic "How LLM evals work"
+```
+
+- **Run it in the background** and tell the user it takes ~20-25 minutes (the
+  video alone is ~15-20). Report the YouTube link it prints at the end.
+- Options: `--format Explainer|Cinematic|Short` (default Explainer; Short is
+  vertical 9:16), `--focus-prompt "for beginners"`, `--sources urls.txt` (use the
+  user's own URLs), `--skip-upload`, `--delete-notebook` (clean up afterwards).
+- Keep `--privacy unlisted` (the default). Use `public` only when the user
+  explicitly asks to publish publicly.
+- Each run uses one of the user's daily NotebookLM video generations: don't
+  start extra runs to "retry" without saying so.
+- **If it stops**, it prints why and saves progress in
+  `uploads/<date>-<slug>/state.json`. Fix the cause, then continue with
+  `python run.py cli/autopipeline.py --resume uploads/<date>-<slug>`; finished
+  steps (including the slow generation) are skipped, never repeated.
+- Failure screenshots land in the bundle folder; read them to see what the UI
+  showed.
+
+### Housekeeping
+```bash
+python run.py cli/auth.py refresh        # keep-alive; runs daily via launchd already
+python run.py cli/delete.py --notebook <id-or-url> --title "<exact title>"   # permanent
+```
 
 ## Core Workflow
 
@@ -58,12 +91,12 @@ Scrapes the NotebookLM homepage and returns all notebook titles + URLs.
 ```bash
 # First discover what's in the notebook
 python run.py cli/ask.py \
-  --notebook-url "https://notebooklm.google.com/notebook/..." \
+  --notebook-url "https://notebook.google.com/notebook/..." \
   --question "What topics and sources does this notebook cover? Give a concise overview."
 
 # Then add with discovered metadata
 python run.py cli/add.py \
-  --url "https://notebooklm.google.com/notebook/..." \
+  --url "https://notebook.google.com/notebook/..." \
   --name "Descriptive Name" \
   --description "What this notebook contains" \
   --topics "topic1,topic2,topic3"
@@ -82,7 +115,7 @@ python run.py cli/ask.py --notebook-id NOTEBOOK_ID --question "Your question"
 
 # By notebook URL (no library required)
 python run.py cli/ask.py \
-  --notebook-url "https://notebooklm.google.com/notebook/..." \
+  --notebook-url "https://notebook.google.com/notebook/..." \
   --question "Your question"
 
 # Debug (show browser)
@@ -92,7 +125,7 @@ python run.py cli/ask.py --notebook-url URL --question "..." --show-browser
 ### Step 6 — Download Audio & Video Overviews
 ```bash
 python run.py cli/download.py \
-  --notebook-url "https://notebooklm.google.com/notebook/..." \
+  --notebook-url "https://notebook.google.com/notebook/..." \
   --output-dir "./downloads"
 ```
 Downloads all generated Audio (.m4a) and Video (.mp4) Overviews headlessly.
