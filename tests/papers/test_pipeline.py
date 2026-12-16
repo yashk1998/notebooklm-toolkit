@@ -64,7 +64,19 @@ DESCRIPTION = (
 )
 
 
-def make_brief(title="Synthetic Alpha Routing") -> Brief:
+def long_description(total=4990) -> str:
+    """A brief description at YouTube's limit: many body lines, then credit and disclosure."""
+    tail = f"\n\n{CREDIT_LINE}\n\n{DISCLOSURE}"
+    lines, size = [], 0
+    while size + len(tail) < total - 60:
+        line = f"Body line {len(lines):03d} about the synthetic paper and what it shows."
+        lines.append(line)
+        size += len(line) + 1
+    body = "\n".join(lines)
+    return (body + "x" * (total - len(body) - len(tail)) + tail)[:total]
+
+
+def make_brief(title="Synthetic Alpha Routing", description=None) -> Brief:
     return Brief(
         video_format="Explainer",
         video_focus="how it works use cases already used analogy misconceptions limitations",
@@ -72,7 +84,7 @@ def make_brief(title="Synthetic Alpha Routing") -> Brief:
         audio_focus="argue through the misconceptions",
         infographic_prompt="one clear infographic",
         yt_title=f"{title}, explained",
-        yt_description=DESCRIPTION,
+        yt_description=description or DESCRIPTION,
         tags=["ai", "paper"],
         thumb_hook="Route Smarter Now",
         thumb_subhead="A synthetic subhead",
@@ -459,6 +471,43 @@ class RunWeekTests(unittest.TestCase):
             ep = load_episode(SLUG1)
             self.assertEqual(ep.ghost_feature_image, "https://blog.example.com/content/images/blog-header.jpg")
             self.assertEqual(ep.ghost_infographic_url, "https://blog.example.com/content/images/infographic.jpg")
+
+    def test_series_link_never_pushes_out_the_credit_or_disclosure(self):
+        desc = long_description()
+        self.assertGreaterEqual(len(desc), 4980)
+        self.assertTrue(desc.endswith(DISCLOSURE))
+        for spotify in (None, "https://open.spotify.com/show/" + "a" * 40):
+            with self.subTest(spotify=spotify), Harness(self) as h:
+                if spotify:
+                    os.environ["SPOTIFY_SHOW_URL"] = spotify
+                with mock.patch.object(pipeline.brief, "write_brief",
+                                       h.fake("write_brief", lambda c, m, r: make_brief(c.title, desc))):
+                    pipeline.run_week(NOW)
+                uploaded = h.args["upload_private"][0]["args"][2]
+                self.assertLessEqual(len(uploaded), pipeline.yt.MAX_DESCRIPTION)
+                self.assertTrue(uploaded.endswith(f"{CREDIT_LINE}\n\n{DISCLOSURE}"))
+                self.assertIn(spotify or "playlist?list=PL1", uploaded)
+                self.assertTrue(uploaded.startswith("Body line 000"))
+                body = uploaded.split("\n\n" + (pipeline.SPOTIFY_PREFIX if spotify else pipeline.PLAYLIST_PREFIX))[0]
+                self.assertTrue(body.endswith("shows.") or body.endswith("x"), body[-80:])  # cut on a line boundary
+                saved = Brief.model_validate_json((h.root / "uploads" / SLUG1 / "brief.json").read_text())
+                self.assertEqual(saved.yt_description, uploaded)
+
+    def test_credit_and_disclosure_are_restored_when_missing(self):
+        with Harness(self) as h:
+            with mock.patch.object(pipeline.brief, "write_brief",
+                                   h.fake("write_brief", lambda c, m, r: make_brief(c.title, "Only a body."))):
+                pipeline.run_week(NOW)
+            uploaded = h.args["upload_private"][0]["args"][2]
+        self.assertTrue(uploaded.startswith("Only a body.\n\n"))
+        self.assertTrue(uploaded.endswith(f"{CREDIT_LINE}\n\n{DISCLOSURE}"))
+
+    def test_upload_refuses_a_description_without_the_disclosure(self):
+        with Harness(self) as h:
+            with mock.patch.object(pipeline, "with_series_link", lambda d, pl: "no disclosure"):
+                with self.assertRaises(pipeline.PipelineError):
+                    pipeline.run_week(NOW)
+            self.assertEqual(h.calls["upload_private"], 0)
 
     def test_description_links_the_playlist_or_spotify(self):
         with Harness(self) as h:

@@ -678,16 +678,29 @@ def _insert_before_credit(description: str, line: str) -> str:
 
 
 def with_series_link(description: str, playlist_id: str) -> str:
-    """The description with one podcast link: Spotify when ``SPOTIFY_SHOW_URL`` is set, else the playlist."""
+    """The episode description: body, then one podcast link, the credit line and the AI disclosure.
+
+    The link is Spotify when ``SPOTIFY_SHOW_URL`` is set, else the playlist. The closing block
+    (link, credit, disclosure) always survives YouTube's limit: the body is trimmed on a line
+    boundary to make room, never the block. Re-running it gives the same text.
+    """
     spotify = os.getenv("SPOTIFY_SHOW_URL", "").strip()
     if spotify.startswith("https://"):
         line = SPOTIFY_PREFIX + spotify
     else:
         line = PLAYLIST_PREFIX + playlist_url(playlist_id)
     kept = "\n".join(
-        ln for ln in description.splitlines() if not ln.startswith((SPOTIFY_PREFIX, PLAYLIST_PREFIX)))
-    kept = re.sub(r"\n{3,}", "\n\n", kept).strip()
-    return _insert_before_credit(kept, line)
+        ln for ln in description.splitlines()
+        if ln.strip() not in (CREDIT_LINE, DISCLOSURE) and not ln.startswith((SPOTIFY_PREFIX, PLAYLIST_PREFIX))
+    )
+    body = re.sub(r"\n{3,}", "\n\n", kept).strip()
+    tail = f"{line}\n\n{CREDIT_LINE}\n\n{DISCLOSURE}"
+    room = yt.MAX_DESCRIPTION - len(tail) - 2
+    if len(body) > room:
+        cut = body[:room]
+        newline = cut.rfind("\n")
+        body = (cut[:newline] if newline > 0 else cut).rstrip()
+    return f"{body}\n\n{tail}" if body else tail
 
 
 def excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
@@ -792,6 +805,9 @@ def _stage(ep: EpisodeState) -> None:
         state.save_episode(ep)
 
     if not ep.video_id:
+        if DISCLOSURE not in description or len(description) > yt.MAX_DESCRIPTION:
+            raise RuntimeError("the YouTube description lost the AI disclosure or is over the limit; "
+                               "nothing was uploaded")
         ep.video_id = yt.upload_private(d / "video.mp4", b.yt_title, description, b.tags)
         state.save_episode(ep)
     if not _done(ep, MARK_THUMBNAIL) and "thumbnail" not in ep.failures:
