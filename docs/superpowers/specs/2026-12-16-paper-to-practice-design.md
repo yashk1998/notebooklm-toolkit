@@ -157,6 +157,20 @@ Tue/Fri        if approved: video scheduled public at slot; audio + infographic
                feed.xml; reminder if not approved by slot - 12h; nothing on silence
 ```
 
+*As built (differences from the flow above):*
+- *The automation is "Paper to Practice: daily" (07:30 IST every day). Its
+  `precheck` means "has work" only: a new dair-ai week, an unfinished episode,
+  a due reminder or an approved episode whose slot has come. Logins are not
+  part of the precheck (an expired login would silently skip the run); `run`
+  itself checks every credential (NotebookLM with a real headless load,
+  YouTube, Ghost, Azure, Claude) before creating anything.*
+- *The approval links to staged files are read-only user-delegation SAS URLs
+  valid for 167 h (just under Azure's 7-day maximum), so a request stays usable
+  until the slot.*
+- *The reminder is not "slot - 12 h": the daily run posts the request again
+  once, on the first 07:30 run within 36 h of the slot (usually the day
+  before).*
+
 ### Schedule, late weeks, and what "this week" means
 
 - The automation runs daily at 07:30 IST with a precheck; it does work only when
@@ -168,6 +182,13 @@ Tue/Fri        if approved: video scheduled public at slot; audio + infographic
   episode moves to the next free slot. A week never takes slots belonging to the
   following week's entry; if both slots are gone, that week's episodes wait for
   approval and take the next free slots.
+  *(As built: each dair-ai week owns the Tuesday and Friday 10:00 IST of the
+  Monday-to-Sunday week right after its end date; paper 1 gets the Tuesday and
+  paper 2 the Friday, each at least 24 h after planning. A passed, too close or
+  held slot moves the paper to the week's other free slot; with none left the
+  episode keeps its own slot and is "late": approving it publishes at once
+  rather than waiting for a later slot. A week never takes the next week's
+  pair. The same rule applies when staging finishes after a slot passed.)*
 
 ### Paper selection (step 2)
 
@@ -181,6 +202,9 @@ already covered; prefer two papers that differ in topic. Output: ranking with a
 one-line reason for each of the 10, the chosen 2, and for each chosen paper its
 canonical paper URL (arXiv abs preferred) and code/project URLs if any. Saved to
 `uploads/weeks/<week>/selection.json` and `covered.json` (history).
+*(As built: there is no `covered.json`; the covered list is
+`state.covered_titles()`, the titles of every staged, approved or published
+episode in the episode state files.)*
 
 ### Research and the brief (step 3)
 
@@ -217,6 +241,10 @@ Tuesday slot). The slot date is fixed when the week is planned, before any
 upload, and stays in the URL even if the episode is approved late or moved.
 Once a file is referenced publicly its URL never changes. Local working folder:
 `uploads/<slug>/` with `state.json`, `brief.json`, assets, and failure screenshots.
+*(As built: the episode state is `data/papers/episodes/<slug>.json` and the week
+state `data/papers/weeks/<week>.json` (under `DATA_DIR`, gitignored);
+`uploads/<slug>/` holds `chosen.json`, `brief.json`, the assets, failure
+screenshots and `approval-request.txt`.)*
 
 Links before they exist: the Spotify show URL is a config value
 (`SPOTIFY_SHOW_URL`) added once Yash has submitted the feed; until then the
@@ -225,6 +253,9 @@ playlist and the RSS feed URL). The blog post is linked only after Yash
 publishes it: a daily read-only check of Ghost (published posts carrying the
 episode's tag) then adds the blog link to that episode's YouTube description
 and feed item. This is the only post-publication edit the pipeline makes.
+*(As built: the description carries one podcast line: "Listen to the podcast:
+<SPOTIFY_SHOW_URL>" once that is set, otherwise "Watch the whole series:
+<playlist URL>". The RSS feed URL is not put in the description.)*
 
 YouTube description: Yash's take (if given at approval) first, then a substantive
 summary, "What you'll learn" bullets, sources with links, credit line for dair-ai
@@ -243,6 +274,13 @@ description (HTML, links to video/blog), `enclosure` (MP3 URL, byte length,
 image = infographic. Regenerated from `episodes.json` (source of truth) on each
 approval; uploaded with a short cache max-age. Builder validates it with a
 public feed validator before Yash submits it to Spotify for Creators.
+*(As built: there is no `episodes.json`; the feed is built from the
+per-episode state files in `data/papers/episodes/`. Approval does not touch
+the feed: `publish-due` (the Tue/Fri 10:05 publish run, or the 07:30 daily run)
+uploads it with every approved episode whose slot has come, and `link-blogs`
+re-uploads it when a blog link is added. `pubDate` is the slot, or the approval
+time when the approval came after the slot. Episode image = `episode-art.jpg`,
+the square art rendered from the infographic.)*
 
 ### Blog draft (Ghost)
 
@@ -284,6 +322,11 @@ touches a published post.
   chat, so its final message is the approval request; Yash replies there and the
   bot runs the approval command. Silence never publishes; a reminder is posted
   in the chat (and notified) 12 h before each slot.
+  *(As built: there is no macOS notification; requests, reminders and results
+  are posted in the bot chat only. The reminder is the daily run's: the first
+  07:30 run within 36 h of the slot posts the request again, once. An approval
+  that stops part way says what is already done and asks for the same
+  `approve <CODE>` again; `skip` is then refused.)*
 - The approval core is channel-independent: a CLI (`approve <code> [take]`,
   `skip <code>`, `status`) holds all the logic and checks. A phone-friendlier
   channel Yash may choose later (not email reading) only has to call it; Gmail
