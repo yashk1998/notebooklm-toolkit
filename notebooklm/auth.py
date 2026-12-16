@@ -112,8 +112,12 @@ class AuthManager:
         deadline = time.time() + timeout_minutes * 60
         while time.time() < deadline:
             try:
+                # Ask the browser first: in Playwright's sync API page.url is a cached
+                # value that only updates during a round trip. Reading URLs alone kept
+                # showing the landing page after a finished sign-in, so it timed out.
+                has_session = self._has_google_session(context)
                 urls = [pg.url for pg in context.pages]
-                if any(is_logged_in_url(u) for u in urls) and self._has_google_session(context):
+                if has_session and any(is_logged_in_url(u) for u in urls):
                     time.sleep(3)  # let the app finish setting its cookies
                     return True
             except Exception:
