@@ -4,8 +4,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from notebooklm.sources import (
+    PAPER_RESEARCH_MODE,
+    RESEARCH_MODES,
     add_source_url,
     add_source_urls,
+    discover_sources,
     extract_urls,
     read_source_urls,
     wait_for_sources_ready,
@@ -21,6 +24,129 @@ class FakeStatusPage:
         if self.statuses:
             self.last_status = self.statuses.pop(0)
         return self.last_status
+
+
+class FakeElement:
+    def __init__(self, page, role, name, text=None, visible=True, on_click=None):
+        self.page = page
+        self.role = role
+        self.name = name
+        self.text = text if text is not None else name
+        self.visible = visible
+        self.on_click = on_click
+
+    def is_visible(self):
+        return self.visible
+
+    def is_enabled(self):
+        return True
+
+    def get_attribute(self, attribute):
+        return self.name if attribute == "aria-label" else None
+
+    def inner_text(self):
+        return self.text
+
+    def click(self, timeout=None):
+        self.page.clicks.append(self.name)
+        if self.on_click:
+            self.on_click()
+
+    def type(self, text, delay=None):
+        self.page.typed.append(text)
+
+    def press(self, key):
+        self.page.typed.append(key)
+
+
+class FakeLocator:
+    def __init__(self, elements):
+        self.elements = list(elements)
+
+    def count(self):
+        return len(self.elements)
+
+    def nth(self, index):
+        return self.elements[index]
+
+    @property
+    def first(self):
+        return self.elements[0]
+
+    def filter(self, has_text=None):
+        return FakeLocator(
+            el for el in self.elements if _matches(has_text, el.text, exact=False)
+        )
+
+
+def _matches(pattern, value, exact):
+    if pattern is None:
+        return True
+    if hasattr(pattern, "search"):
+        return bool(pattern.search(value))
+    return value == pattern if exact else pattern.lower() in value.lower()
+
+
+class FakeResearchPage:
+    """The Sources-panel research box: a mode dropdown, Submit, then Import."""
+
+    def __init__(self):
+        self.clicks = []
+        self.typed = []
+        self.body = "Sources"
+        mode = FakeElement(self, "button", "Fast Research", on_click=self._open_menu)
+        self.mode = mode
+        self.options = [
+            FakeElement(
+                self,
+                "menuitem",
+                label,
+                text=f"icon\n{label}\nhint",
+                visible=False,
+                on_click=lambda label=label: self._choose(label),
+            )
+            for label in ("Fast Research", "Deep Research")
+        ]
+        self.import_button = FakeElement(self, "button", "Import", visible=False)
+        self.elements = [
+            FakeElement(self, "textbox", "Discover sources based on the inputted query"),
+            FakeElement(self, "button", "Web"),
+            mode,
+            *self.options,
+            FakeElement(self, "button", "Submit", on_click=self._finish),
+            self.import_button,
+        ]
+
+    def _open_menu(self):
+        for option in self.options:
+            option.visible = True
+
+    def _choose(self, label):
+        self.mode.name = label
+        for option in self.options:
+            option.visible = False
+
+    def _finish(self):
+        # Wording seen live: Fast lists a few rows plus "N more sources"; Deep
+        # shows a report card reading "15 sources discovered".
+        if self.mode.name == "Deep Research":
+            self.body = (
+                "Deep Research completed!\nA report title\n15 sources discovered\n"
+                "Top 15 sources\nDelete\nImport"
+            )
+        else:
+            self.body = "Fast Research completed! 3 shown, 7 more sources"
+        self.import_button.visible = True
+
+    def get_by_role(self, role, name=None, exact=False):
+        return FakeLocator(
+            el
+            for el in self.elements
+            if el.role == role and _matches(name, el.name, exact)
+        )
+
+    def inner_text(self, selector):
+        return self.body
 
 
 class SourceTests(unittest.TestCase):
@@ -96,6 +222,38 @@ class SourceTests(unittest.TestCase):
             [call.args[1] for call in add_one.call_args_list],
             ["https://a.example", "https://b.example"],
         )
+
+    def test_paper_research_mode_is_deep_research(self):
+        # Live 2026-12-16: Deep Research finished in ~4.4 min with 15 sources.
+        self.assertIn(PAPER_RESEARCH_MODE, RESEARCH_MODES)
+        self.assertEqual(PAPER_RESEARCH_MODE, "Deep Research")
+
+    @patch("notebooklm.sources.time.sleep")
+    def test_discover_selects_research_mode(self, sleep):
+        page = FakeResearchPage()
+
+        offered = discover_sources(page, "A paper title", research_mode="Deep Research")
+
+        self.assertEqual(
+            [click for click in page.clicks if not click.startswith("Discover")],
+            ["Fast Research", "Deep Research", "Submit", "Import"],
+        )
+        self.assertEqual(page.mode.name, "Deep Research")
+        self.assertEqual(offered, 15)
+
+    @patch("notebooklm.sources.time.sleep")
+    def test_discover_keeps_fast_research_without_opening_the_menu(self, sleep):
+        page = FakeResearchPage()
+
+        offered = discover_sources(page, "A topic")
+
+        self.assertEqual(offered, 10)
+        self.assertNotIn("Deep Research", page.clicks)
+        self.assertEqual(page.clicks[-2:], ["Submit", "Import"])
+
+    def test_discover_rejects_unknown_research_mode(self):
+        with self.assertRaisesRegex(ValueError, "research mode"):
+            discover_sources(FakeResearchPage(), "A topic", research_mode="Slow Research")
 
 
 if __name__ == "__main__":

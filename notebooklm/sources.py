@@ -8,6 +8,13 @@ from typing import Iterable, Optional
 from urllib.parse import urlparse
 
 
+# Labels of the research-mode dropdown next to the Sources-panel search box.
+RESEARCH_MODES = ("Fast Research", "Deep Research")
+# Live 2026-12-16: Deep Research on a paper title finished in ~4.4 min with 15
+# sources plus its own report (Fast takes seconds for ~10), so papers use Deep.
+# Pass discover_sources a timeout of several minutes with it.
+PAPER_RESEARCH_MODE = "Deep Research"
+
 _URL_RE = re.compile(r"https?://[^\s<>\]\[\"')]+", re.IGNORECASE)
 
 
@@ -237,12 +244,38 @@ def add_source_urls(
     return len(unique_urls)
 
 
-def _discover_via_research_box(page, topic: str, timeout_seconds: float) -> Optional[int]:
+def _select_research_mode(page, mode: str) -> None:
+    """Pick a mode in the research dropdown; its button is named after the mode."""
+    names = "|".join(re.escape(label) for label in RESEARCH_MODES)
+    trigger = _first_visible(
+        page.get_by_role("button", name=re.compile(rf"^\s*({names})\s*$", re.I))
+    )
+    if trigger is None:
+        raise RuntimeError("Could not find the research mode dropdown.")
+    if (trigger.get_attribute("aria-label") or "").strip() == mode:
+        return
+    trigger.click(timeout=5000)
+    time.sleep(0.5)
+    option = _first_visible(page.get_by_role("menuitem").filter(has_text=mode))
+    if option is None:
+        raise RuntimeError(f"Research mode {mode!r} is not offered in the dropdown.")
+    option.click(timeout=5000)
+    time.sleep(0.5)
+    if (trigger.get_attribute("aria-label") or "").strip() != mode:
+        raise RuntimeError(f"Research mode did not switch to {mode!r}.")
+    print(f"  Discovery: research mode set to {mode}.")
+
+
+def _discover_via_research_box(
+    page, topic: str, timeout_seconds: float, research_mode: str = "Fast Research"
+) -> Optional[int]:
     """Current UI: a "Search the web for new sources" box in the Sources panel.
 
-    Submitting runs Fast Research, which lists ~10 web sources ("3 shown, N more")
-    with Delete / Import buttons. Returns how many were offered, or None when the
-    box is absent (legacy UI) so the caller can fall back.
+    A dropdown beside it picks the mode ("Fast Research" or "Deep Research").
+    Submitting lists web sources (Fast: "3 shown, N more"; Deep: a report card
+    with "N sources discovered") with Delete / Import buttons. Importing a Deep
+    run also adds the report itself as a source. Returns how many were offered,
+    or None when the box is absent (legacy UI) so the caller can fall back.
     """
     boxes = page.get_by_role(
         "textbox", name=re.compile(r"discover sources based on", re.I)
@@ -258,6 +291,7 @@ def _discover_via_research_box(page, topic: str, timeout_seconds: float) -> Opti
         # waiting; the box stays disabled until it is imported or dismissed.
         print("  Discovery: importing research results left by an earlier run.")
     else:
+        _select_research_mode(page, research_mode)
         box.click(timeout=5000)
         box.type(topic, delay=30)
         submit = _first_visible(page.get_by_role("button", name="Submit", exact=True))
@@ -265,7 +299,7 @@ def _discover_via_research_box(page, topic: str, timeout_seconds: float) -> Opti
             box.press("Enter")
         else:
             submit.click(timeout=5000)
-        print("  Discovery: Fast Research started via the Sources search box.")
+        print(f"  Discovery: {research_mode} started via the Sources search box.")
 
     deadline = time.time() + timeout_seconds
     import_button = None
@@ -273,7 +307,7 @@ def _discover_via_research_box(page, topic: str, timeout_seconds: float) -> Opti
         time.sleep(5)
         body = page.inner_text("body")
         if re.search(r"research (failed|couldn.t)|no sources found", body, re.I):
-            raise RuntimeError("NotebookLM Fast Research found no usable sources.")
+            raise RuntimeError(f"NotebookLM {research_mode} found no usable sources.")
         if re.search(r"research completed", body, re.I):
             import_button = _first_visible(
                 page.get_by_role("button", name=re.compile(r"^\s*import\s*$", re.I))
@@ -281,11 +315,18 @@ def _discover_via_research_box(page, topic: str, timeout_seconds: float) -> Opti
             if import_button is not None:
                 break
     if import_button is None:
-        raise RuntimeError("Fast Research did not finish with an Import button in time.")
+        raise RuntimeError(
+            f"{research_mode} did not finish with an Import button in time."
+        )
 
     body = page.inner_text("body")
-    more = re.search(r"(\d+) more sources?", body)
-    offered = (int(more.group(1)) if more else 0) + 3
+    # Deep Research reports "15 sources discovered"; Fast lists 3 + "N more".
+    discovered = re.search(r"(\d+) sources? discovered", body, re.I)
+    if discovered:
+        offered = int(discovered.group(1))
+    else:
+        more = re.search(r"(\d+) more sources?", body)
+        offered = (int(more.group(1)) if more else 0) + 3
     import_button.click(timeout=5000)
     print(f"  Discovery: imported ~{offered} researched source(s).")
     return offered
@@ -296,13 +337,24 @@ def discover_sources(
     topic: str,
     screenshot_dir: Optional[Path] = None,
     timeout_seconds: float = 180,
+    research_mode: str = "Fast Research",
 ) -> int:
-    """Find web sources for a topic with NotebookLM and import them all."""
+    """Find web sources for a topic with NotebookLM and import them all.
+
+    ``research_mode`` is a label from ``RESEARCH_MODES``. Deep Research takes
+    minutes rather than seconds, so give it a matching ``timeout_seconds``.
+    """
     topic = topic.strip()
     if not topic:
         raise ValueError("Discovery topic must not be empty.")
+    if research_mode not in RESEARCH_MODES:
+        raise ValueError(
+            f"Unknown research mode {research_mode!r}; expected one of {RESEARCH_MODES}."
+        )
     try:
-        imported = _discover_via_research_box(page, topic, timeout_seconds)
+        imported = _discover_via_research_box(
+            page, topic, timeout_seconds, research_mode
+        )
         if imported is not None:
             return imported
         _click_strategies(
