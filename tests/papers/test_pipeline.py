@@ -390,6 +390,15 @@ class RunWeekTests(unittest.TestCase):
         self.assertEqual(slots[0], tue22)  # its own slot is held, Friday is paper 2's: late, shared
         self.assertFalse(any(s > datetime(2026, 12, 27, tzinfo=IST) for s in slots))
 
+    def test_sources_wait_for_the_deep_research_imports_to_settle(self):
+        with Harness(self) as h:
+            pipeline.run_week(NOW)
+        for kw in h.args["wait_for_sources_ready"]:
+            self.assertEqual(kw["stable_polls"], pipeline.SOURCES_STABLE_POLLS)
+            self.assertEqual(kw["poll_seconds"], pipeline.SOURCES_STABLE_POLL_SECONDS)
+            self.assertEqual(kw["timeout_seconds"], pipeline.SOURCES_READY_TIMEOUT_SECONDS)
+        self.assertGreaterEqual(pipeline.SOURCES_STABLE_POLLS, 3)
+
     def test_research_uses_deep_research_mode_and_timeout(self):
         with Harness(self) as h:
             pipeline.run_week(NOW)

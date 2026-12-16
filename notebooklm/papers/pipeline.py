@@ -69,6 +69,10 @@ PAPER_SLUG_CHARS = 40
 NOTEBOOK_TITLE_CHARS = 100
 SETTLE_SECONDS = 8  # let a freshly opened notebook render before using it
 SOURCES_READY_TIMEOUT_SECONDS = 900
+# After Deep Research its ~30 imports land a few at a time: wait until the source count has
+# held for this many polls in a row, this far apart (still capped by the timeout above).
+SOURCES_STABLE_POLLS = 3
+SOURCES_STABLE_POLL_SECONDS = 10
 WAIT_TIMEOUT_SECONDS = 3600  # video ~16 min, audio longer; both papers generate in parallel
 WAIT_POLL_SECONDS = 60
 URL_CHECK_TIMEOUT_SECONDS = 10
@@ -528,7 +532,9 @@ def _add_sources(page, ep: EpisodeState, d: Path) -> None:
             research_mode=sources.PAPER_RESEARCH_MODE,
         )
         _mark(ep, "sources:research")
-    if not sources.wait_for_sources_ready(page, min_count=1, timeout_seconds=SOURCES_READY_TIMEOUT_SECONDS):
+    if not sources.wait_for_sources_ready(page, min_count=1, timeout_seconds=SOURCES_READY_TIMEOUT_SECONDS,
+                                          poll_seconds=SOURCES_STABLE_POLL_SECONDS,
+                                          stable_polls=SOURCES_STABLE_POLLS):
         raise RuntimeError("sources did not finish processing in time; re-run to continue")
     _mark(ep, "sources")
 

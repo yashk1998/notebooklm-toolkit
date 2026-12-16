@@ -197,6 +197,41 @@ class SourceTests(unittest.TestCase):
 
         self.assertTrue(ready)
 
+    def test_wait_for_sources_ready_waits_for_a_stable_count_when_asked(self):
+        # Deep Research imports land a few at a time: count 1 with nothing processing is not done.
+        counts = [1, 4, 9, 9, 9, 9]
+        page = FakeStatusPage([{"count": c, "processing": 0, "failed": 0} for c in counts])
+        with patch("notebooklm.sources.time.sleep") as sleep:
+            ready = wait_for_sources_ready(page, min_count=1, timeout_seconds=600,
+                                           poll_seconds=10, stable_polls=3)
+        self.assertTrue(ready)
+        self.assertEqual(page.statuses, [{"count": 9, "processing": 0, "failed": 0}])  # 5 polls used
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [10] * 4)
+
+    def test_wait_for_sources_ready_stable_count_resets_while_processing(self):
+        ready, busy, later = ({"count": 5, "processing": 0, "failed": 0},
+                              {"count": 5, "processing": 1, "failed": 0},
+                              {"count": 7, "processing": 0, "failed": 0})
+        page = FakeStatusPage([ready, busy, ready, ready, ready, later])
+        with patch("notebooklm.sources.time.sleep"):
+            self.assertTrue(wait_for_sources_ready(page, min_count=1, timeout_seconds=600,
+                                                   poll_seconds=0, stable_polls=3))
+        self.assertEqual(page.statuses, [later])  # three ready polls in a row after the busy one
+
+    @patch("notebooklm.sources.time.time")
+    def test_wait_for_sources_ready_stable_wait_is_capped_by_the_timeout(self, clock):
+        clock.side_effect = [0, 5, 20, 40]
+        page = FakeStatusPage([{"count": c, "processing": 0, "failed": 0} for c in (1, 2, 3)])
+        with patch("notebooklm.sources.time.sleep"):
+            self.assertFalse(wait_for_sources_ready(page, min_count=1, timeout_seconds=30,
+                                                    poll_seconds=10, stable_polls=3))
+
+    def test_wait_for_sources_ready_default_returns_on_the_first_ready_poll(self):
+        page = FakeStatusPage([{"count": 1, "processing": 0, "failed": 0},
+                               {"count": 9, "processing": 0, "failed": 0}])
+        self.assertTrue(wait_for_sources_ready(page, min_count=1, timeout_seconds=0, poll_seconds=0))
+        self.assertEqual(len(page.statuses), 1)
+
     def test_wait_for_sources_ready_reports_failed_ingestion(self):
         page = FakeStatusPage([{"count": 2, "processing": 0, "failed": 1}])
 

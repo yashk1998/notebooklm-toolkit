@@ -573,11 +573,21 @@ def wait_for_sources_ready(
     min_count: int = 1,
     timeout_seconds: int = 300,
     poll_seconds: float = 5,
+    stable_polls: int = 1,
 ) -> bool:
-    """Wait until enough source rows exist and all ingestion work has finished."""
+    """Wait until enough source rows exist and all ingestion work has finished.
+
+    With ``stable_polls`` > 1 the source count must also stay the same, with nothing
+    processing, for that many polls in a row (``poll_seconds`` apart): after Deep Research
+    the imported sources land a few at a time, so one quiet poll is not the end of it.
+    ``timeout_seconds`` still caps the whole wait.
+    """
     if min_count < 1:
         raise ValueError("min_count must be at least 1.")
+    if stable_polls < 1:
+        raise ValueError("stable_polls must be at least 1.")
     deadline = time.time() + timeout_seconds
+    last_count, streak = None, 0
     while True:
         status = _source_status(page) or {}
         count = int(status.get("count", 0))
@@ -590,7 +600,12 @@ def wait_for_sources_ready(
         if failed:
             raise RuntimeError(f"NotebookLM reported {failed} failed source(s).")
         if count >= min_count and processing == 0:
-            return True
+            streak = streak + 1 if count == last_count else 1
+            last_count = count
+            if streak >= stable_polls:
+                return True
+        else:
+            last_count, streak = None, 0
         if time.time() >= deadline:
             return False
         time.sleep(poll_seconds)
