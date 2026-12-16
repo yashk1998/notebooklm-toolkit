@@ -389,6 +389,26 @@ class RunWeekTests(unittest.TestCase):
                 self.assertIn("generate:video", ep.completed)
             self.assertEqual(h.calls["trigger_video_overview"], 2)
 
+    def test_the_video_format_is_on_disk_before_the_generate_marker(self):
+        # A crash between the two saves must never leave a marked video with a wrong brief.
+        seen = []
+        real_save = state.save_episode
+
+        def save(ep):
+            if "generate:video" in ep.completed and not seen:
+                seen.append(pipeline._load_brief(ep).video_format)
+            real_save(ep)
+
+        with Harness(self) as h:
+            cinematic = lambda chosen, material, recent: make_brief(chosen.title).model_copy(
+                update={"video_format": "Cinematic"})
+            with mock.patch.object(pipeline.brief, "write_brief", h.fake("write_brief", cinematic)), \
+                    mock.patch.object(pipeline.generation, "trigger_video_overview",
+                                      h.fake("trigger_video_overview", "Explainer")), \
+                    mock.patch.object(pipeline.state, "save_episode", save):
+                pipeline.run_week(NOW)
+        self.assertEqual(seen, ["Explainer"])
+
     def test_week_already_processed_is_a_no_op(self):
         with Harness(self) as h:
             pipeline.run_week(NOW)

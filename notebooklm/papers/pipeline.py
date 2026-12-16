@@ -569,19 +569,22 @@ def _prepare(ep: EpisodeState, headless: bool) -> None:
                 marker = f"generate:{kind}"
                 if not _done(ep, marker):
                     used = _trigger(kind, page, b, d)
+                    b = _record_video_format(ep, b, kind, used)  # before the marker is saved
                     _mark(ep, marker)
-                    b = _record_video_format(ep, b, kind, used)
         _mark(ep, "generate")
 
 
 def _record_video_format(ep: EpisodeState, b: Brief, kind: str, used) -> Brief:
-    """Keep brief.json's video format true to what was generated (recent-format variety reads it)."""
+    """Keep brief.json's video format true to what was generated (recent-format variety reads it).
+
+    Writes brief.json only; the caller's marker save follows, so a crash in between leaves
+    the brief right and the marker unset (a re-run finds the video generating and skips it).
+    """
     if kind != "video" or not isinstance(used, str) or not used or used == b.video_format:
         return b
     print(f"  [{ep.slug}] video generated as {used} instead of {b.video_format}")
     b = b.model_copy(update={"video_format": used})
     _save_brief(ep, b)
-    _save(ep)
     return b
 
 
@@ -631,8 +634,8 @@ def _retry(ep: EpisodeState, kinds: list[str], headless: bool) -> None:
         for kind in kinds:
             print(f"  [{ep.slug}] NotebookLM reports the {kind} generation failed; retrying it once")
             used = _trigger(kind, page, b, d)
-            _mark(ep, f"retry:{kind}")
             b = _record_video_format(ep, b, kind, used)
+            _mark(ep, f"retry:{kind}")
 
 
 def _wait_step(ep: EpisodeState, headless: bool) -> None:
