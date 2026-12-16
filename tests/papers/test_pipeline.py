@@ -8,6 +8,7 @@ blob, video, playlist item, Ghost image and draft) exactly once.
 import contextlib
 import io
 import os
+import sys
 import tempfile
 import unittest
 from collections import Counter, defaultdict
@@ -638,6 +639,76 @@ class HasWorkAndCleanupTests(unittest.TestCase):
                 for name in media_names:
                     self.assertTrue((h.root / "uploads" / slug / name).exists())
             self.assertEqual(load_episode("old").status, "published")  # state untouched
+
+
+class CliTests(unittest.TestCase):
+    def cli(self, *argv):
+        from cli import papers as cli_papers
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", ["papers.py", *argv]):
+            code = cli_papers.main()
+        return code, out.getvalue()
+
+    def test_precheck_exit_codes(self):
+        with mock.patch.object(pipeline, "has_work", return_value=True):
+            self.assertEqual(self.cli("precheck")[0], 0)
+        with mock.patch.object(pipeline, "has_work", return_value=False):
+            self.assertEqual(self.cli("precheck")[0], 1)
+
+    def test_status_lists_slug_slot_and_status_without_codes(self):
+        with Harness(self):
+            save_episode(published_ep("2026-12-15-a", datetime(2026, 12, 15, 10, 0, tzinfo=IST),
+                                      status="staged", approval_code="SECRET"))
+            code, out = self.cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn("2026-12-15-a", out)
+        self.assertIn("staged", out)
+        self.assertIn("Tue 15 Dec 2026, 10:00 IST", out)
+        self.assertNotIn("SECRET", out)
+
+    def test_approve_and_skip_exit_nonzero_on_refusal(self):
+        with mock.patch.object(pipeline.approval, "approve", return_value=approval.REFUSED + "no"):
+            self.assertEqual(self.cli("approve", "ABC")[0], 1)
+        with mock.patch.object(pipeline.approval, "approve", return_value="Approved: x") as approve:
+            code, out = self.cli("approve", "ABC", "--take", "my take")
+            self.assertEqual(code, 0)
+            self.assertIn("Approved: x", out)
+            args = approve.call_args
+            self.assertEqual(args.args[:2], ("ABC", "my take"))
+            self.assertIsNotNone(args.args[2].tzinfo)
+        with mock.patch.object(pipeline.approval, "skip", return_value=approval.REFUSED + "no"):
+            self.assertEqual(self.cli("skip", "ABC")[0], 1)
+        with mock.patch.object(pipeline.approval, "skip", return_value="Skipped: x"):
+            self.assertEqual(self.cli("skip", "ABC")[0], 0)
+
+    def test_request_reprints_the_approval_text(self):
+        with Harness(self):
+            pipeline.run_week(NOW)
+            code, out = self.cli("request", SLUG1)
+            ep = load_episode(SLUG1)
+        self.assertEqual(code, 0)
+        self.assertIn(f"approve {ep.approval_code}", out)
+
+    def test_request_refuses_an_episode_not_awaiting_approval(self):
+        with Harness(self):
+            save_episode(published_ep("a", NOW))
+            code, out = self.cli("request", "a")
+        self.assertEqual(code, 1)
+        self.assertIn("published", out)
+
+    def test_run_reports_failure_with_exit_1(self):
+        with mock.patch.object(pipeline, "run_week", side_effect=pipeline.PipelineError("boom")):
+            code, out = self.cli("run")
+        self.assertEqual(code, 1)
+        self.assertIn("boom", out)
+
+    def test_run_passes_dry_run_and_browser_flags(self):
+        with mock.patch.object(pipeline, "run_week", return_value=[]) as run:
+            self.assertEqual(self.cli("run", "--dry-run", "--show-browser")[0], 0)
+        kwargs = run.call_args.kwargs
+        self.assertTrue(kwargs["dry_run"])
+        self.assertFalse(kwargs["headless"])
 
 
 class UrlCheckTests(unittest.TestCase):

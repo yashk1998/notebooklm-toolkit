@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Paper to Practice: the weekly paper-to-episode pipeline and its approval commands.
+
+    python run.py cli/papers.py run [--dry-run] [--show-browser]
+    python run.py cli/papers.py status
+    python run.py cli/papers.py request SLUG          # reprint an approval request
+    python run.py cli/papers.py approve CODE [--take "your take"]
+    python run.py cli/papers.py skip CODE
+    python run.py cli/papers.py publish-due
+    python run.py cli/papers.py link-blogs
+    python run.py cli/papers.py precheck              # exit 0 when a run has work, else 1
+    python run.py cli/papers.py cleanup
+
+``run`` reads the newest dair-ai week, picks two papers and stages each episode
+(private video, private audio, Ghost draft), then prints its approval request.
+Progress is saved after every step; running it again continues where it stopped.
+Nothing is published until ``approve`` gets a valid code.
+"""
+
+import argparse
+import sys
+from datetime import datetime
+
+from notebooklm.papers import approval, pipeline, state
+from notebooklm.papers.schedule import IST
+
+
+def _now() -> datetime:
+    return datetime.now(IST)
+
+
+def _run(args) -> int:
+    try:
+        episodes = pipeline.run_week(_now(), headless=not args.show_browser, dry_run=args.dry_run)
+    except KeyboardInterrupt:
+        print("\nInterrupted; run it again to continue where it stopped.")
+        return 130
+    except Exception as error:
+        print(f"\nPipeline stopped: {error}")
+        print("Fix the cause, then run again: python run.py cli/papers.py run")
+        return 1
+    if not args.dry_run:
+        for ep in episodes:
+            print(f"{ep.slug}: {ep.status}")
+    return 0
+
+
+def _status(args) -> int:
+    episodes = state.all_episodes()
+    if not episodes:
+        print("No episodes yet.")
+        return 0
+    for ep in episodes:
+        slot = approval._slot_text(pipeline._slot(ep))
+        print(f"{ep.slug}  {ep.status:<9}  {slot}  next: {pipeline.next_step(ep)}")
+    return 0
+
+
+def _request(args) -> int:
+    try:
+        ep = state.load_episode(args.slug)
+    except FileNotFoundError:
+        print(f"No episode {args.slug!r}.")
+        return 1
+    if ep.status != "staged":
+        print(f"{ep.slug} is {ep.status}, not awaiting approval; there is no request to send.")
+        return 1
+    print(pipeline.send_request(ep))
+    return 0
+
+
+def _answer(text: str) -> int:
+    print(text)
+    return 1 if text.startswith(approval.REFUSED) else 0
+
+
+def _approve(args) -> int:
+    return _answer(pipeline.approval.approve(args.code, args.take, _now()))
+
+
+def _skip(args) -> int:
+    return _answer(pipeline.approval.skip(args.code))
+
+
+def _publish_due(args) -> int:
+    published = pipeline.publish_due(_now())
+    print("Published: " + ", ".join(published) if published else "Nothing due.")
+    return 0
+
+
+def _link_blogs(args) -> int:
+    linked = pipeline.link_blogs(_now())
+    print("Linked blogs: " + ", ".join(linked) if linked else "No newly published blog posts.")
+    return 0
+
+
+def _precheck(args) -> int:
+    return 0 if pipeline.has_work(_now()) else 1
+
+
+def _cleanup(args) -> int:
+    removed = pipeline.cleanup_local(_now())
+    for path in removed:
+        print(f"deleted {path}")
+    if not removed:
+        print("Nothing to clean up.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Paper to Practice weekly pipeline")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="Plan the newest week and stage its episodes (resumable)")
+    run.add_argument("--dry-run", action="store_true", help="Plan and print only; create nothing")
+    run.add_argument("--show-browser", action="store_true")
+    run.set_defaults(fn=_run)
+
+    sub.add_parser("status", help="List episodes with slot, status and next step").set_defaults(fn=_status)
+
+    req = sub.add_parser("request", help="Reprint an episode's approval request")
+    req.add_argument("slug")
+    req.set_defaults(fn=_request)
+
+    appr = sub.add_parser("approve", help="Approve a staged episode by its code")
+    appr.add_argument("code")
+    appr.add_argument("--take", help="Your take, added to the YouTube description and the draft")
+    appr.set_defaults(fn=_approve)
+
+    skip = sub.add_parser("skip", help="Skip a staged episode by its code")
+    skip.add_argument("code")
+    skip.set_defaults(fn=_skip)
+
+    sub.add_parser("publish-due", help="Add approved episodes whose slot has come to the feed") \
+        .set_defaults(fn=_publish_due)
+    sub.add_parser("link-blogs", help="Link newly published blog posts (read-only on Ghost)") \
+        .set_defaults(fn=_link_blogs)
+    sub.add_parser("precheck", help="Exit 0 when a run has work, else 1").set_defaults(fn=_precheck)
+    sub.add_parser("cleanup", help="Delete local media 30 days after publication").set_defaults(fn=_cleanup)
+
+    args = parser.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
