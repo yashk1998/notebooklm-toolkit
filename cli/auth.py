@@ -5,6 +5,7 @@ import argparse
 import sys
 
 from notebooklm.auth import AuthManager
+from notebooklm.papers.state import BrowserBusy, BrowserLock
 
 
 def main():
@@ -58,8 +59,15 @@ def main():
             sys.exit(1)
 
     elif args.command == "refresh":
-        nb_ok = auth.refresh_session()
-        print(f"NotebookLM session : {'refreshed' if nb_ok else 'NEEDS LOGIN (run: python run.py cli/auth.py reauth)'}")
+        # Only one Chrome may use the browser profile at a time. If the paper pipeline
+        # holds it, skip the NotebookLM part (not a login problem) and carry on.
+        nb_ok = True
+        try:
+            with BrowserLock(blocking=False):
+                nb_ok = auth.refresh_session()
+            print(f"NotebookLM session : {'refreshed' if nb_ok else 'NEEDS LOGIN (run: python run.py cli/auth.py reauth)'}")
+        except BrowserBusy:
+            print("NotebookLM session : skipped (pipeline running)")
         from notebooklm.youtube import refresh_token_noninteractive
         yt_ok = refresh_token_noninteractive()
         print(f"YouTube token      : {'refreshed' if yt_ok else 'NEEDS LOGIN (run: python run.py cli/upload.py --auth-only)'}")
