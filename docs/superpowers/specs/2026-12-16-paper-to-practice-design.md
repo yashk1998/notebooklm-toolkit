@@ -147,8 +147,10 @@ Mon 07:30 IST  Orca automation "Paper to Practice: weekly"
                   upload audio + infographic to the PRIVATE Azure container
                   `podcast-staging/<slug>/` (approval links use short-lived
                   read-only SAS URLs); create Ghost DRAFT post (its feature
-                  image is the only pre-approval asset Ghost serves publicly,
-                  at an unguessable Ghost URL; accepted)
+                  image, blog-header.jpg rendered from the infographic, and the
+                  full infographic shown inside the draft are uploaded to Ghost
+                  before approval and served publicly at unguessable Ghost
+                  URLs; accepted)
   4 notify    approval request per paper (see Approval)
 Tue/Fri        if approved: video scheduled public at slot; audio + infographic
                copied to public `podcast/episodes/<slug>/`; episode added to
@@ -205,7 +207,8 @@ canonical paper URL (arXiv abs preferred) and code/project URLs if any. Saved to
 | video.mp4 | NotebookLM Video Overview | YouTube, private until approved, then `publishAt` slot; playlist "Paper to Practice" (created once if missing) |
 | thumbnail.jpg | `scripts/make_thumbnail.py` with Claude's hook/subhead/accent | YouTube `thumbnails.set` |
 | audio.mp3 | NotebookLM Audio Overview (m4a) → ffmpeg MP3 | Azure `podcast/episodes/<slug>/audio.mp3` |
-| infographic.png | NotebookLM Infographic | Azure `podcast/episodes/<slug>/infographic.png`; Ghost feature image |
+| infographic.png | NotebookLM Infographic | Azure `podcast/episodes/<slug>/infographic.png`; uploaded to Ghost and shown in full inside the draft (before approval) |
+| blog-header.jpg | `art.render_blog_header` around the infographic, with the series band and hook | Ghost feature image (uploaded before approval); Azure `podcast/episodes/<slug>/blog-header.jpg` |
 | blog draft | Claude, from the notebook material | Ghost draft (never published) |
 | metadata | Claude | YouTube title/description/tags; feed item; blog |
 
@@ -244,10 +247,11 @@ public feed validator before Yash submits it to Spotify for Creators.
 ### Blog draft (Ghost)
 
 Created via Admin API, `status: "draft"` only. Title = YouTube title (or a
-blog-specific variant), feature image = infographic (uploaded via Ghost images
-API), excerpt, tags (e.g. "Paper to Practice", topic tags). Body (HTML card):
+blog-specific variant), feature image = blog-header.jpg (rendered from the
+infographic; uploaded via Ghost images API), excerpt, tags (e.g. "Paper to Practice", topic tags). Body (HTML card):
 placeholder block for Yash's take (filled from the approval note if given),
 embedded YouTube player, embedded `<audio controls>` pointing at the Azure MP3,
+the full infographic (uploaded via Ghost images API),
 then sections mirroring the six coverage points, references, dair-ai credit.
 The pipeline writes the body only when it creates the draft. Afterwards it
 never rewrites the body: on approval, if the draft is unchanged since creation
