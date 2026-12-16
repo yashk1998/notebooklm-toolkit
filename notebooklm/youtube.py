@@ -284,7 +284,7 @@ def upload_video(
         return _execute(request)
     except HttpError as e:
         msg = str(e)
-        if "containsSyntheticMedia" in msg or "syntheticMedia" in msg.lower():
+        if "containsSyntheticMedia" in msg or "syntheticmedia" in msg.lower():
             print("  API rejected containsSyntheticMedia; retrying without it.")
             print("  >> Remember to set 'Altered or synthetic content' manually in YouTube Studio.")
             body["status"].pop("containsSyntheticMedia", None)

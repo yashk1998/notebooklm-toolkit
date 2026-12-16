@@ -47,6 +47,20 @@ class UploadSyntheticFlagTests(unittest.TestCase):
         self.assertTrue(self.bodies[0]["status"]["containsSyntheticMedia"])
         self.assertNotIn("containsSyntheticMedia", self.bodies[1]["status"])
 
+    def test_rejection_naming_the_flag_in_another_case_is_recognised(self):
+        hits = []
+
+        def execute(request):
+            _, status = request
+            if "containsSyntheticMedia" in status:
+                raise HttpError(mock.Mock(status=400, reason="bad"), b"invalid value for syntheticmedia")
+            return "VID3"
+
+        with mock.patch.object(youtube, "_execute", side_effect=execute):
+            vid = youtube.upload_video(self.bundle, title_override="T", description_override="D",
+                                       tags_override=[], on_flag_rejected=lambda: hits.append(1))
+        self.assertEqual((vid, hits), ("VID3", [1]))
+
     def test_accepted_flag_does_not_call_on_flag_rejected(self):
         hits = []
         with mock.patch.object(youtube, "_execute", return_value="VID2"):
