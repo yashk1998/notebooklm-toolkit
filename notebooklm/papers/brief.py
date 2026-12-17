@@ -192,7 +192,8 @@ use URLs that appear in the material or are the paper or code URLs given.
 - thumb_hook: 2 to 4 words for the thumbnail headline. thumb_subhead: a short \
 line under 60 characters. accent: one of amber, teal, coral, violet.
 - blog_title and blog_html: a blog draft body (no <html>/<body>, no embeds, no \
-audio or video players, no take placeholder: those are added later). Sections \
+audio or video players, no take placeholder: the audio player and the take \
+placeholder are added later). Sections \
 (h2) mirroring the six coverage points, then a References section. Allowed \
 tags only: h2 h3 h4 p ul ol li a strong em b i code pre blockquote br hr table \
 thead tbody tr th td sup sub. The only attribute allowed is href on a, and only \

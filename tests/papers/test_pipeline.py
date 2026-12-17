@@ -624,8 +624,6 @@ class RunWeekTests(unittest.TestCase):
             html = draft["html"]
             positions = [
                 html.index(ghost.TAKE_PLACEHOLDER),
-                html.index("<iframe"),
-                html.index("https://www.youtube.com/embed/vid1"),
                 html.index("<audio controls"),
                 html.index('<img src="https://blog.example.com/content/images/infographic.jpg"'),
                 html.index(BLOG_HTML),
@@ -645,6 +643,14 @@ class RunWeekTests(unittest.TestCase):
             ep = load_episode(SLUG1)
             self.assertEqual(ep.ghost_feature_image, "https://blog.example.com/content/images/blog-header.jpg")
             self.assertEqual(ep.ghost_infographic_url, "https://blog.example.com/content/images/infographic.jpg")
+
+    def test_ghost_draft_body_does_not_embed_the_video(self):
+        with Harness(self) as h:
+            pipeline.run_week(NOW)
+            html = h.args["create_draft"][0]["html"]
+            self.assertNotIn("<iframe", html)
+            self.assertNotIn("youtube.com/embed", html)
+            self.assertNotIn(load_episode(SLUG1).video_id, html)
 
     def test_closing_block_fits_the_byte_limit_with_multibyte_text(self):
         line = "\u201cRouting\u201d cuts cost\u2014a lot\u2014for agents."

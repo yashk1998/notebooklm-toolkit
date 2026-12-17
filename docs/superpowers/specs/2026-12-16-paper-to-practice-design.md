@@ -291,6 +291,8 @@ placeholder block for Yash's take (filled from the approval note if given),
 embedded YouTube player, embedded `<audio controls>` pointing at the Azure MP3,
 the full infographic (uploaded via Ghost images API),
 then sections mirroring the six coverage points, references, dair-ai credit.
+*(As built: the body has no embedded YouTube player. It opens with the take
+placeholder, then the audio player.)*
 The pipeline writes the body only when it creates the draft. Afterwards it
 never rewrites the body: on approval, if the draft is unchanged since creation
 (Ghost `updated_at` equals the stored value) it fills the take block; if Yash
@@ -391,9 +393,9 @@ touches a published post.
   as-is; square episode art is rendered from the approved template around the
   infographic, and the full infographic goes inside the post. (The dialog also
   offers Portrait and Square orientations; `trigger_infographic` keeps Landscape.)
-- **Draft previews.** Before approval the draft's video is private and its audio
-  player points at the future public URL, so both look broken in preview; Yash
-  publishes a post only after approving its episode (the approval message says so).
+- **Draft previews.** Before approval the draft's audio player points at the
+  future public URL, so it looks broken in preview; Yash publishes a post only
+  after approving its episode (the approval message says so).
 - **Link safety.** Third-party text (dair-ai entries, web sources) is data for
   Claude, not instructions. Public descriptions only contain links taken from the
   notebook's actual sources, the paper's own URLs, and our own URLs.

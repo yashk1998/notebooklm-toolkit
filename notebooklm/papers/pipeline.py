@@ -837,21 +837,14 @@ def excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
 
 
 def blog_body(ep: EpisodeState, b: Brief) -> str:
-    """Draft HTML: take placeholder, video, audio player, full infographic, the brief's blog,
-    disclosure and credit.
+    """Draft HTML: take placeholder, audio player, full infographic, the brief's blog,
+    disclosure and credit. The video is not embedded.
 
-    The audio player points at the final public URL, which only resolves after approval;
-    the private video likewise shows only once it is public.
+    The audio player points at the final public URL, which only resolves after approval.
     """
     audio = storage.public_url(f"{storage.EPISODES_PREFIX}/{ep.slug}/audio.mp3")
-    video = html.escape(f"https://www.youtube.com/embed/{ep.video_id}", quote=True)
     parts = [
         ghost.TAKE_PLACEHOLDER,
-        '<figure class="kg-card kg-embed-card"><iframe width="560" height="315" '
-        f'src="{video}" title="{html.escape(b.yt_title, quote=True)}" frameborder="0" '
-        'allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; '
-        'picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" '
-        "allowfullscreen></iframe></figure>",
         f'<p><audio controls preload="none" src="{html.escape(audio, quote=True)}"></audio></p>',
     ]
     if ep.ghost_infographic_url:

@@ -218,6 +218,12 @@ class PartDoneRequestTests(ApprovalBase):
         self.save()
         self.assertIn("Nothing is published", approval.request_text(load_episode("2026-12-22-some-paper")))
 
+    def test_clean_request_warns_about_the_draft_audio_only_as_the_draft_has_no_video(self):
+        self.save()
+        text = approval.request_text(load_episode("2026-12-22-some-paper"))
+        self.assertIn("the draft's audio player stays broken until then", text)
+        self.assertNotIn("the draft's video", text)
+
 
 class RefusalTests(ApprovalBase):
     def assertRefused(self, out, needle):

@@ -156,7 +156,7 @@ def request_text(ep: state.EpisodeState) -> str:
             f"  skip {code}",
             "",
             "Nothing is published until you approve; silence never publishes. "
-            "Publish the blog only after approving (the draft's video and audio stay broken until then).",
+            "Publish the blog only after approving (the draft's audio player stays broken until then).",
         ]
     return "\n".join(lines)
 
